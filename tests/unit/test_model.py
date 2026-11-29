@@ -8,6 +8,7 @@ causal, padded rows never write state, the KV-cache path agrees with a full
 forward, and 128 decode steps stay finite.
 """
 
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
@@ -16,8 +17,14 @@ from torch.nn import functional as F
 from transformers import GPT2Config, GPT2LMHeadModel
 
 from dynamic_gpt2.config import DynamicConfig
-from dynamic_gpt2.model import DynamicGPT2Model, DynamicLMOutput
+from dynamic_gpt2.model import (
+    DynamicGPT2Model,
+    DynamicLMOutput,
+    _apply_sentiment_shift,
+    _SentimentParameterModule,
+)
 from dynamic_gpt2.modules import DynamicParameterModule
+from dynamic_gpt2.training import Stage0Trainer
 from dynamic_gpt2.weight_range import parameter_checksum
 
 
@@ -455,3 +462,342 @@ def test_wrapped_gpt2_submodule_types_support_forward_and_backward():
         out.sum().backward()
         assert bool(torch.isfinite(out).all()), name
         assert parameter_checksum(module) == before, name
+
+
+# ---------------------------------------------------------------------------
+# V2-A: additive sentiment pathway integration
+# ---------------------------------------------------------------------------
+
+
+def _sentiment_model(seed: int = 71, **overrides) -> DynamicGPT2Model:
+    """Tiny sentiment-enabled model with an attenuated shift for stable tests."""
+    torch.manual_seed(1234)
+    fields = {"seed": seed, "enable_sentiment": True, "sentiment_lambda": 1e-3}
+    fields.update(overrides)
+    config = DynamicConfig(**fields)
+    return DynamicGPT2Model(
+        config, checkpoint=None, gpt2_config=_gpt2_config()
+    )
+
+
+def _activate(model: DynamicGPT2Model) -> None:
+    """Turn on a small but nonzero valence shift for integration tests."""
+    with torch.no_grad():
+        model.sentiment_pathway.q.weight.fill_(0.1)
+        model.sentiment_pathway.alpha.fill_(0.5)
+
+
+def test_sentiment_forward_exposes_logits_and_a_separate_aux_loss_component():
+    model = _sentiment_model(seed=71)
+    ids = torch.randint(1, 128, (2, 4))
+    labels = ids.clone()
+    sentiment_labels = torch.tensor([0, 1])
+    before = parameter_checksum(model.base)
+
+    plain = model(ids, labels=labels)
+
+    assert isinstance(plain, DynamicLMOutput)
+    assert model.sentiment_pathway is not None
+    assert tuple(plain.sentiment_logits.shape) == (2, model.config.sentiment_num_labels)
+    assert plain.sentiment_loss is None
+    assert torch.allclose(
+        plain.loss,
+        F.cross_entropy(
+            plain.logits[:, :-1].reshape(-1, 128), labels[:, 1:].reshape(-1)
+        ),
+    )
+
+    labeled = model(ids, labels=labels, sentiment_labels=sentiment_labels)
+
+    expected_lm = F.cross_entropy(
+        labeled.logits[:, :-1].reshape(-1, 128), labels[:, 1:].reshape(-1)
+    )
+    expected_aux = model.config.sentiment_aux_weight * F.cross_entropy(
+        labeled.sentiment_logits, sentiment_labels
+    )
+    assert labeled.sentiment_loss is not None
+    assert torch.allclose(labeled.sentiment_loss, expected_aux)
+    assert torch.allclose(labeled.loss, expected_lm + expected_aux)
+    assert parameter_checksum(model.base) == before
+
+
+def test_aux_component_works_without_lm_labels_and_validates_batch_size():
+    model = _sentiment_model(seed=72)
+    ids = torch.randint(1, 128, (2, 3))
+    sentiment_labels = torch.tensor([1, 0])
+
+    out = model(ids, sentiment_labels=sentiment_labels)
+
+    assert out.loss is not None
+    assert torch.allclose(out.loss, out.sentiment_loss)
+    with pytest.raises(ValueError, match="sentiment_labels"):
+        model(ids, sentiment_labels=torch.tensor([1]))
+
+
+def test_trainer_owns_the_aux_term_and_does_not_double_count_it():
+    config = DynamicConfig(seed=73, enable_sentiment=True, sentiment_lambda=1e-3)
+    torch.manual_seed(1234)
+    model = DynamicGPT2Model(config, checkpoint=None, gpt2_config=_gpt2_config())
+    outputs: list[DynamicLMOutput] = []
+    original_forward = model.forward
+
+    def recording_forward(*args, **kwargs):
+        output = original_forward(*args, **kwargs)
+        outputs.append(output)
+        return output
+
+    model.forward = recording_forward
+    trainer = Stage0Trainer(model, config)
+    ids = torch.randint(1, 128, (2, 4))
+    sentiment_labels = torch.tensor([1, 0])
+
+    result = trainer.step(
+        {"input_ids": ids, "labels": ids, "sentiment_labels": sentiment_labels}
+    )
+    output = outputs[-1]
+
+    assert "sentiment" in result.components
+    # The model's own loss stays the pure LM objective: the trainer supplies
+    # sentiment_labels itself and adds exactly one weighted component.
+    assert torch.allclose(
+        output.loss,
+        F.cross_entropy(
+            output.logits[:, :-1].reshape(-1, 128), ids[:, 1:].reshape(-1)
+        ),
+    )
+    expected = config.sentiment_aux_weight * F.cross_entropy(
+        output.sentiment_logits, sentiment_labels
+    )
+    assert torch.allclose(
+        torch.tensor(result.components["sentiment"]), expected, atol=1e-6
+    )
+    assert output.sentiment_loss is None
+
+
+def test_disabled_path_is_bitwise_unchanged_and_zero_gate_reproduces_it():
+    def make(enabled: bool) -> DynamicGPT2Model:
+        torch.manual_seed(1234)
+        return DynamicGPT2Model(
+            DynamicConfig(seed=75, enable_sentiment=enabled),
+            checkpoint=None,
+            gpt2_config=_gpt2_config(),
+        )
+
+    disabled = make(False)
+    enabled = make(True)
+    ids = torch.randint(1, 128, (2, 4))
+
+    assert disabled.sentiment_pathway is None
+    assert all(not isinstance(w, _SentimentParameterModule)
+               for w in disabled.wrapped_modules)
+    assert all(isinstance(w, _SentimentParameterModule)
+               for w in enabled.wrapped_modules)
+
+    off_logits = disabled(ids).logits
+    on_output = enabled(ids)
+    assert torch.equal(on_output.logits, off_logits)
+    assert torch.equal(enabled._sentiment_context[1], torch.zeros(2))
+    assert on_output.sentiment_loss is None
+
+
+def test_sentiment_shift_touches_only_bias_parameters_and_leaves_weights_alone():
+    params = {
+        "weight": torch.randn(2, 3, 4),
+        "bias": torch.randn(2, 4),
+        "ln.weight": torch.randn(2, 4),
+        "ln.bias": torch.randn(2, 4),
+    }
+    originals = {name: value.clone() for name, value in params.items()}
+    delta = torch.tensor([0.25, -0.5])
+
+    assert _apply_sentiment_shift(params, None, 2, 1e6, torch.device("cpu")) is params
+
+    shifted = _apply_sentiment_shift(params, delta, 2, 1e6, torch.device("cpu"))
+    assert torch.equal(shifted["weight"], originals["weight"])
+    assert torch.equal(shifted["ln.weight"], originals["ln.weight"])
+    assert torch.allclose(shifted["bias"], originals["bias"] + delta[:, None])
+    assert torch.allclose(shifted["ln.bias"], originals["ln.bias"] + delta[:, None])
+    assert all(torch.equal(params[name], value) for name, value in originals.items())
+
+    clamped = _apply_sentiment_shift(params, delta, 2, 0.1, torch.device("cpu"))
+    expected = (originals["ln.bias"] + delta[:, None]).clamp(-0.1, 0.1)
+    assert torch.allclose(clamped["ln.bias"], expected)
+    with pytest.raises(ValueError, match="expected 2"):
+        _apply_sentiment_shift(params, torch.ones(3), 2, 1e6, torch.device("cpu"))
+
+    zero = _sentiment_model(seed=77, sentiment_lambda=1e-3)
+    active = _sentiment_model(seed=77, sentiment_lambda=1e-3)
+    _activate(active)
+    ids = torch.randint(1, 128, (2, 3))
+
+    out_zero = zero(ids)
+    out_active = active(ids)
+
+    assert not torch.allclose(out_zero.logits, out_active.logits)
+    assert torch.equal(zero.effective_head_weight(), active.effective_head_weight())
+    for wrapper_zero, wrapper_active in zip(
+        zero.wrapped_modules, active.wrapped_modules
+    ):
+        for name in wrapper_zero.state_keys():
+            assert torch.equal(
+                wrapper_zero.state_for(name).S, wrapper_active.state_for(name).S
+            )
+
+
+def test_zero_gate_uses_one_pass_and_active_gate_probes_once_per_sequence():
+    model = _sentiment_model(seed=79, sentiment_lambda=1e-4)
+    calls: list[torch.Tensor | None] = []
+    original = model._sentiment_delta_context
+
+    @contextmanager
+    def counting(delta):
+        calls.append(delta)
+        with original(delta) as value:
+            yield value
+
+    model._sentiment_delta_context = counting
+    ids = torch.randint(1, 128, (1, 3))
+    model(ids)
+    assert len(calls) == 1  # no wasted probe while alpha == 0
+
+    _activate(model)
+    first = model(ids, use_cache=True)
+    assert len(calls) == 3  # one probe + one real pass
+    model(ids[:, -1:], past_key_values=first.past_key_values, use_cache=True)
+    assert len(calls) == 4  # cached steps reuse the stored context
+    model(ids[:, :2])
+    assert len(calls) == 6  # a new sequence probes again
+
+
+def test_sentiment_kv_cache_tied_head_and_checksum_survive_an_active_shift():
+    full = _sentiment_model(seed=81, sentiment_lambda=1e-4)
+    incremental = _sentiment_model(seed=81, sentiment_lambda=1e-4)
+    ids = torch.randint(1, 128, (1, 4))
+    before = parameter_checksum(full.base)
+
+    # With the gate closed the KV-cache path is the untouched V1 path.
+    expected = full(ids, use_cache=True).logits
+    first = incremental(ids[:, :3], use_cache=True)
+    assert first.past_key_values is not None
+    last = incremental(
+        ids[:, 3:], past_key_values=first.past_key_values, use_cache=True
+    ).logits
+    assert torch.equal(expected[:, 3:], last)
+
+    # Once active, a full pass over a prefix and a cached pass over the same
+    # prefix pool the same whole-tokenization context and stay identical.
+    active_full = _sentiment_model(seed=82, sentiment_lambda=1e-4)
+    active_inc = _sentiment_model(seed=82, sentiment_lambda=1e-4)
+    for model in (active_full, active_inc):
+        _activate(model)
+    ref = active_full(ids[:, :3], use_cache=True)
+    cached = active_inc(ids[:, :3], use_cache=True)
+    assert torch.equal(ref.logits, cached.logits)
+    context = active_inc._sentiment_context
+    step = active_inc(
+        ids[:, 3:], past_key_values=cached.past_key_values, use_cache=True
+    )
+    assert step.past_key_values[0][0].shape == (1, 4, 4, 8)
+    assert bool(torch.isfinite(step.logits).all())
+    assert active_inc._sentiment_context is context  # stored context is reused
+
+    assert active_full.lm_head.embedding is active_full.wte
+    assert (
+        active_full.effective_head_weight() is active_full.wte.state_for("weight").S
+    )
+    assert parameter_checksum(active_full.base) == before
+
+
+def test_zero_gate_preserves_prefix_causality_with_sentiment_enabled():
+    left = _sentiment_model(seed=83)
+    right = _sentiment_model(seed=83)
+    ids = torch.randint(1, 128, (1, 5))
+    changed = ids.clone()
+    changed[0, 3:] = torch.randint(1, 128, (1, 2))
+
+    assert torch.equal(left(ids).logits[:, :3], right(changed).logits[:, :3])
+
+
+def test_active_gate_pools_the_whole_sequence_by_design():
+    left = _sentiment_model(seed=84, sentiment_lambda=1e-4)
+    right = _sentiment_model(seed=84, sentiment_lambda=1e-4)
+    for model in (left, right):
+        _activate(model)
+    ids = torch.randint(1, 128, (1, 5))
+    changed = ids.clone()
+    changed[0, 3:] = torch.randint(1, 128, (1, 2))
+
+    left(ids)
+    right(changed)
+
+    # Whole-tokenization pooling intentionally makes valence depend on future
+    # tokens; only the zero-gate path is bit-for-bit prefix causal.
+    assert not torch.allclose(
+        left._sentiment_context[1], right._sentiment_context[1]
+    )
+
+
+def test_sentiment_backward_preserves_frozen_base_and_trains_pathway():
+    model = _sentiment_model(seed=85, sentiment_lambda=1e-3)
+    _activate(model)
+    ids = torch.randint(1, 128, (2, 4))
+    labels = ids.clone()
+    before = parameter_checksum(model.base)
+
+    out = model(ids, labels=labels, sentiment_labels=torch.tensor([0, 1]))
+    out.loss.backward()
+
+    assert parameter_checksum(model.base) == before
+    assert all(param.grad is None for param in model.base.parameters())
+    assert model.sentiment_pathway.head.weight.grad is not None
+    assert model.sentiment_pathway.q.weight.grad is not None
+
+
+def test_sentiment_state_does_not_leak_across_batch_rows_or_sequences():
+    left = _sentiment_model(seed=87, sentiment_lambda=1e-4)
+    right = _sentiment_model(seed=87, sentiment_lambda=1e-4)
+    for model in (left, right):
+        _activate(model)
+    ids = torch.randint(1, 128, (2, 4))
+    changed = ids.clone()
+    changed[1] = torch.randint(1, 128, (1, 4))
+
+    out_left = left(ids)
+    out_right = right(changed)
+
+    assert torch.equal(out_left.logits[0], out_right.logits[0])
+    assert torch.equal(out_left.sentiment_logits[0], out_right.sentiment_logits[0])
+    assert not torch.allclose(out_left.logits[1], out_right.logits[1])
+    assert torch.equal(
+        left._sentiment_context[0][:1], right._sentiment_context[0][:1]
+    )
+    assert not torch.allclose(
+        left._sentiment_context[0][:1], left._sentiment_context[0][1:]
+    )
+
+    # A fresh sequence re-samples its own context rather than reusing a stale
+    # one from the previous call on the same module.
+    left(ids[:, :2])
+    first = left._sentiment_context[1].detach().clone()
+    left(changed[:, :2])
+    second = left._sentiment_context[1].detach().clone()
+    assert not torch.allclose(first, second)
+
+
+def test_sentiment_parameters_round_trip_through_deduplicated_state_dict():
+    model = _sentiment_model(seed=89)
+    model(torch.randint(1, 128, (2, 3)))
+    saved = model.state_dict()
+
+    assert any(key.startswith("sentiment_pathway.") for key in saved)
+    fresh = _sentiment_model(seed=89)
+    result = fresh.load_state_dict(saved)
+
+    assert not result.missing_keys
+    assert not result.unexpected_keys
+    assert torch.equal(
+        fresh.sentiment_pathway.q.weight, model.sentiment_pathway.q.weight
+    )
+    assert torch.equal(
+        fresh.sentiment_pathway.head.weight, model.sentiment_pathway.head.weight
+    )

@@ -8,6 +8,19 @@ bias tensors used by the wrappers' existing ``functional_call`` path. Frozen
 checkpoint parameters are never written, the V1 weight dynamics and KV cache
 are untouched, and with the flag false this module behaves exactly as before.
 
+Loss ownership (V2-A / V2-B contract): ``forward(..., sentiment_labels=...)``
+puts ``sentiment_aux_weight * CE`` into both ``DynamicLMOutput.loss`` and the
+separate ``DynamicLMOutput.sentiment_loss`` component. ``Stage0Trainer`` takes
+``sentiment_labels`` from the batch but does not forward them into the model,
+so it computes that term itself from ``sentiment_logits`` and adds it once.
+If a caller does pass labels to the model, a trainer that inspects
+``sentiment_loss`` reports the component without adding it a second time.
+Callers must use exactly one of those two ownership paths, never both. With
+the gate at zero no probe pass is needed (the real pass supplies the pooled
+features); once the gate is active, one extra pass per new sequence is the
+deliberate cost of computing ``S`` and ``v`` from the *whole* tokenization
+before any bias is shifted.
+
 A :class:`DynamicGPT2Model` loads a frozen ``GPT2LMHeadModel`` checkpoint and
 drives every applicable GPT-2 submodule through
 :class:`~dynamic_gpt2.modules.DynamicParameterModule`: token and position
@@ -77,6 +90,7 @@ class DynamicLMOutput:
     past_key_values: tuple | None = None
     cache: tuple | None = None
     sentiment_logits: torch.Tensor | None = None
+    sentiment_loss: torch.Tensor | None = None
 
 
 class _DynamicAttention(nn.Module):
@@ -260,20 +274,13 @@ class _SentimentParameterModule(DynamicParameterModule):
             effective[name] = usable
 
         params = {name: effective[self._canonical[name]] for name in self._canonical}
-        delta = self._sentiment_delta
-        if delta is not None:
-            shift = torch.as_tensor(delta).to(
-                device=B.device, dtype=torch.float32
-            ).reshape(-1)
-            if shift.numel() != batch:
-                raise ValueError(
-                    f"sentiment shift has {shift.numel()} rows, expected {batch}"
-                )
-            limit = float(self.config.weight_clamp)
-            for name, value in list(params.items()):
-                if name.endswith("bias"):
-                    broadcast = shift.reshape((batch,) + (1,) * (value.ndim - 1))
-                    params[name] = (value + broadcast).clamp(-limit, limit)
+        params = _apply_sentiment_shift(
+            params,
+            self._sentiment_delta,
+            batch,
+            float(self.config.weight_clamp),
+            B.device,
+        )
 
         scalar_names = {
             name
@@ -300,6 +307,35 @@ class _SentimentParameterModule(DynamicParameterModule):
             ),
         )(params, tuple(args), kwargs)
         return self._squeeze_batch(output) if single_input else output
+
+
+def _apply_sentiment_shift(
+    params: dict[str, torch.Tensor],
+    delta: torch.Tensor | None,
+    batch: int,
+    limit: float,
+    device: torch.device,
+) -> dict[str, torch.Tensor]:
+    """Return effective params with a per-row shift on affine biases only.
+
+    ``delta`` holds one scalar per batch row. Weight tensors are returned
+    untouched (same object when there is no shift), and every bias tensor is
+    shifted out of place then clamped to the V1 ``weight_clamp`` range.
+    """
+    if delta is None:
+        return params
+    shift = torch.as_tensor(delta).to(device=device, dtype=torch.float32).reshape(-1)
+    if shift.numel() != int(batch):
+        raise ValueError(
+            f"sentiment shift has {shift.numel()} rows, expected {batch}"
+        )
+    effective = dict(params)
+    for name, value in effective.items():
+        if not name.endswith("bias"):
+            continue
+        broadcast = shift.reshape((int(batch),) + (1,) * (value.ndim - 1))
+        effective[name] = (value + broadcast).clamp(-limit, limit)
+    return effective
 
 
 def _resolve_checkpoint(checkpoint: str | Path) -> Path:
@@ -781,35 +817,53 @@ class DynamicGPT2Model(nn.Module):
             )
 
         sentiment_logits: torch.Tensor | None = None
+        sentiment_loss: torch.Tensor | None = None
         shift: torch.Tensor | None = None
+        logits: torch.Tensor | None = None
+        cache: tuple | None = None
         if self.config.enable_sentiment:
             pathway = self.sentiment_pathway
             if pathway is None:
                 raise RuntimeError("sentiment pathway is missing despite being enabled")
-            # A fresh prompt gets one probe pass to pool final-layer hidden
-            # states. Incremental generation reuses that sequence's context.
+            # Incremental generation reuses that sequence's context. A fresh
+            # sequence needs pooled hidden states before the shift is known.
             reuse = (
                 self._sentiment_context is not None
                 and past_key_values is not None
                 and int(self._sentiment_context[0].shape[0]) == batch
             )
             if not reuse:
-                snapshot = self._snapshot_dynamic_state()
-                try:
-                    _, probe_hidden, _ = run_steps(None)
-                finally:
-                    self._restore_dynamic_state(snapshot)
-                pooled_probe = self._pool_hidden(
-                    probe_hidden, key_mask[:, past_len:total]
-                ).detach()
+                if float(pathway.gate.detach()) == 0.0 or float(
+                    self.config.sentiment_lambda
+                ) == 0.0:
+                    # The shift is exactly zero, so the real pass itself is
+                    # the probe: no second forward, no RNG snapshot to undo.
+                    logits, real_hidden, cache = run_steps(None)
+                    pooled = self._pool_hidden(
+                        real_hidden, key_mask[:, past_len:total]
+                    ).detach()
+                else:
+                    # An active gate needs S and v from the whole tokenization
+                    # before any bias is shifted. The probe exactly restores
+                    # dynamic state and every private sampler afterwards.
+                    snapshot = self._snapshot_dynamic_state()
+                    try:
+                        _, probe_hidden, _ = run_steps(None)
+                    finally:
+                        self._restore_dynamic_state(snapshot)
+                    pooled = self._pool_hidden(
+                        probe_hidden, key_mask[:, past_len:total]
+                    ).detach()
                 S = pathway.sample_S(self._sentiment_bias_defaults(), batch=batch)
-                v = pathway.valence(pooled_probe)
-                self._sentiment_context = (S, v, pooled_probe)
+                v = pathway.valence(pooled)
+                self._sentiment_context = (S, v, pooled)
             S, v, pooled = self._sentiment_context
-            shift = pathway.bias_shift(S, v.detach())
+            if logits is None:
+                shift = pathway.bias_shift(S, v.detach())
             sentiment_logits = pathway.classify(pooled)
 
-        logits, _, cache = run_steps(shift)
+        if logits is None:
+            logits, _, cache = run_steps(shift)
         loss = None
         if labels is not None:
             shifted_labels = labels.to(device)[:, 1:].contiguous()
@@ -833,6 +887,7 @@ class DynamicGPT2Model(nn.Module):
                 ignore_index=-100,
             )
             aux_loss = float(self.config.sentiment_aux_weight) * aux
+            sentiment_loss = aux_loss
             loss = aux_loss if loss is None else loss + aux_loss
         return DynamicLMOutput(
             loss=loss,
@@ -840,6 +895,7 @@ class DynamicGPT2Model(nn.Module):
             past_key_values=cache,
             cache=cache,
             sentiment_logits=sentiment_logits,
+            sentiment_loss=sentiment_loss,
         )
 
     # ------------------------------------------------------------------

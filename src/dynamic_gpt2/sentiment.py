@@ -259,9 +259,10 @@ class SentimentPathway(nn.Module):
 
         The head consumes ``head(h)`` as required; the pooled features are also
         modulated by the learned valence (``v == 0`` at construction, so this
-        is an identity at start). This small builder choice gives the labeled
-        objective a gradient path into ``q``, so sentiment labels actually
-        train the valence signal used to shift biases.
+        is an identity at start). The modulation deliberately does **not**
+        include ``alpha``: the auxiliary labels must be able to train ``q``
+        while the gate is still at its zero initialization, otherwise valence
+        can never learn and the gate would only ever shift by zero.
         """
         h = torch.as_tensor(pooled_hidden).to(
             dtype=torch.float32, device=self.head.weight.device
@@ -273,7 +274,7 @@ class SentimentPathway(nn.Module):
                 f"pooled hidden width {h.shape[-1]} != {self.hidden_size}"
             )
         v = self.valence(h)
-        conditioned = h * (1.0 + self.gate * v.unsqueeze(-1))
+        conditioned = h * (1.0 + v.unsqueeze(-1))
         return self.head(conditioned)
 
     def forward(self, pooled_hidden: torch.Tensor) -> torch.Tensor:
