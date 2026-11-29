@@ -21,9 +21,12 @@ counters required by §8 are returned per step and accumulated in
 :attr:`Stage0Trainer.counters`.
 
 When ``config.enable_sentiment`` is true, a batch carrying ``sentiment_labels``
-also contributes ``config.sentiment_aux_weight * CE(sentiment_logits, labels)``
-to the step loss.  KD remains gated off unless ``config.enable_kd`` is set and
-a teacher is available.  Stage 1 optional selective unfreezing is provided by
+adds ``config.sentiment_aux_weight * CE(sentiment_logits, labels)`` unless the
+model already owns that term: a model-provided ``sentiment_loss`` is reported
+in the components but never added a second time, because the canonical model
+contract includes it in ``output.loss``.  KD remains gated off unless
+``config.enable_kd`` is set and a teacher is available.  Stage 1 optional
+selective unfreezing is provided by
 :meth:`Stage0Trainer.enable_stage1_unfreeze` (a no-op unless
 ``config.enable_stage1`` is set).
 """
@@ -530,24 +533,32 @@ class Stage0Trainer:
         return self.kd_tau * kl
 
     def _sentiment_term(
-        self, output: Any, sentiment_labels: torch.Tensor | None, zero: torch.Tensor
-    ) -> torch.Tensor | None:
-        """Weighted auxiliary sentiment CE when explicitly enabled and labeled.
+        self, output: Any, sentiment_labels: torch.Tensor | None
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+        """Return ``(reported_component, additive_term)`` for the aux loss.
 
-        ``enable_sentiment=False`` always returns ``None`` so labeled batches
-        remain backward compatible with the base Stage 0 objective.  When the
-        model exposes ``sentiment_logits`` we compute cross-entropy here; some
-        integrations may instead expose an already-computed ``sentiment_loss``,
-        which is accepted as a fallback.  A model with sentiment enabled but no
-        logits/loss attribute simply contributes no term (the pathway itself
-        may be gated off internally).
+        ``enable_sentiment=False`` returns no component so labeled batches stay
+        backward compatible with the base Stage 0 objective.  The canonical
+        model contract puts ``sentiment_aux_weight * CE`` into both
+        ``output.loss`` and the separate ``output.sentiment_loss`` attribute.
+        That value is reported but never added again: the model already owns
+        the single aux term.  When only ``sentiment_logits`` are exposed, the
+        trainer computes the weighted CE itself and adds it once.  A model with
+        sentiment enabled but neither attribute simply contributes no term
+        (the pathway itself may be gated off internally).
         """
         if not getattr(self.config, "enable_sentiment", False):
-            return None
+            return None, None
         if sentiment_labels is None:
-            return None
+            return None, None
 
         weight = float(getattr(self.config, "sentiment_aux_weight", 0.0))
+        model_aux = getattr(output, "sentiment_loss", None)
+        if torch.is_tensor(model_aux):
+            # Already weighted and already included in output.loss by the model.
+            # Reporting it must not duplicate it in the objective.
+            return model_aux, None
+
         sentiment_logits = getattr(output, "sentiment_logits", None)
         if torch.is_tensor(sentiment_logits):
             labels = sentiment_labels.to(sentiment_logits.device).reshape(-1).long()
@@ -556,17 +567,15 @@ class Stage0Trainer:
                 raise ValueError(
                     "sentiment_labels batch size does not match sentiment_logits"
                 )
-            return weight * F.cross_entropy(logits, labels)
-
-        aux = getattr(output, "sentiment_loss", None)
-        if torch.is_tensor(aux):
-            return weight * aux
+            term = weight * F.cross_entropy(logits, labels)
+            return term, term
 
         aux = getattr(output, "aux_loss", None)
         if torch.is_tensor(aux):
-            return weight * aux
+            term = weight * aux
+            return term, term
 
-        return None
+        return None, None
 
     def enable_stage1_unfreeze(self) -> list[str]:
         """Selectively unfreeze the top N transformer blocks for Stage 1.
@@ -601,10 +610,20 @@ class Stage0Trainer:
             )
 
         changed: list[str] = []
+        # Wrappers keep references to the original checkpoint tensors, so a
+        # parameter reachable through a wrapper may be shared with ``model.base``.
+        # Never flip those flags: doing so would put frozen weights in the
+        # optimizer and break the §2.1 checksum invariant.
+        base = getattr(self.model, "base", None)
+        frozen_ids = (
+            {id(param) for param in base.parameters()}
+            if base is not None
+            else set()
+        )
 
         def set_trainable(module: Any, prefix: str, trainable: bool) -> None:
             for name, param in module.named_parameters():
-                if param.requires_grad == trainable:
+                if id(param) in frozen_ids or param.requires_grad == trainable:
                     continue
                 param.requires_grad_(trainable)
                 changed.append(f"{prefix}.{name}")
@@ -668,7 +687,7 @@ class Stage0Trainer:
         entropy = self._entropy_term(recorder, zero)
         stability, drift, records, max_abs_z, max_abs_delta = self._state_terms(zero)
         kd = self._kd_term(logits, input_ids, attention_mask)
-        sentiment = self._sentiment_term(output, sentiment_labels, zero)
+        sentiment_component, sentiment = self._sentiment_term(output, sentiment_labels)
 
         components = {
             "lm": float(lm.detach()),
@@ -678,8 +697,8 @@ class Stage0Trainer:
         }
         if kd is not None:
             components["kd"] = float(kd.detach())
-        if sentiment is not None:
-            components["sentiment"] = float(sentiment.detach())
+        if sentiment_component is not None:
+            components["sentiment"] = float(sentiment_component.detach())
         total = (
             lm
             + entropy

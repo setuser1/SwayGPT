@@ -112,15 +112,19 @@ class DatasetSplit:
 
     Each iteration yields a dict of ``[batch, seq]`` ``torch.Tensor`` objects
     with keys ``input_ids``, ``attention_mask``, ``labels`` and (when labels
-    exist) ``sentiment_labels``.  Batches are rebuilt on every iteration, so a
-    split can be reused for multiple epochs. ``shuffle`` uses a dedicated seeded
-    ``random.Random`` instance and does not disturb global RNG state.
+    exist) ``sentiment_labels``.  Variable-length examples are right-padded to
+    the longest sequence in the batch; padded label positions use ``-100`` so
+    the model's cross-entropy ignores them.  Unlabeled sentiment rows also use
+    ``-100``.  Batches are rebuilt on every iteration, so a split can be reused
+    for multiple epochs. ``shuffle`` uses a dedicated seeded ``random.Random``
+    instance and does not disturb global RNG state.
     """
 
     examples: list[EncodedExample]
     batch_size: int = DEFAULT_BATCH_SIZE
     shuffle: bool = False
     seed: int = 0
+    pad_token_id: int = 0
 
     def __len__(self) -> int:
         if not self.examples:
@@ -134,20 +138,36 @@ class DatasetSplit:
         size = max(1, int(self.batch_size))
         for start in range(0, len(order), size):
             chunk = [self.examples[index] for index in order[start : start + size]]
+            width = max(len(example.input_ids) for example in chunk)
+            input_ids: list[list[int]] = []
+            attention_mask: list[list[int]] = []
+            labels: list[list[int]] = []
+            for example in chunk:
+                padding = width - len(example.input_ids)
+                input_ids.append(
+                    list(example.input_ids) + [int(self.pad_token_id)] * padding
+                )
+                attention_mask.append(list(example.attention_mask) + [0] * padding)
+                labels.append(
+                    [
+                        token if mask else -100
+                        for token, mask in zip(example.labels, example.attention_mask)
+                    ]
+                    + [-100] * padding
+                )
             batch: dict[str, torch.Tensor] = {
-                "input_ids": torch.tensor(
-                    [example.input_ids for example in chunk], dtype=torch.long
-                ),
-                "attention_mask": torch.tensor(
-                    [example.attention_mask for example in chunk], dtype=torch.long
-                ),
-                "labels": torch.tensor(
-                    [example.labels for example in chunk], dtype=torch.long
-                ),
+                "input_ids": torch.tensor(input_ids, dtype=torch.long),
+                "attention_mask": torch.tensor(attention_mask, dtype=torch.long),
+                "labels": torch.tensor(labels, dtype=torch.long),
             }
-            if chunk[0].sentiment_label is not None:
+            if any(example.sentiment_label is not None for example in chunk):
+                # -100 is the model's ignore_index for rows without a label.
                 batch["sentiment_labels"] = torch.tensor(
-                    [example.sentiment_label for example in chunk], dtype=torch.long
+                    [
+                        -100 if example.sentiment_label is None else example.sentiment_label
+                        for example in chunk
+                    ],
+                    dtype=torch.long,
                 )
             yield batch
 
@@ -303,12 +323,17 @@ def load_dataset(
     valid_order = order[:valid_count]
     train_order = order[valid_count:]
 
+    pad_token_id = getattr(tokenizer, "pad_token_id", None)
+    if pad_token_id is None:
+        pad_token_id = getattr(tokenizer, "eos_token_id", 0)
+
     def split(indices: Sequence[int], is_train: bool) -> DatasetSplit:
         return DatasetSplit(
             examples=[examples[index] for index in indices],
             batch_size=max(1, int(batch_size)),
             shuffle=bool(is_train and shuffle_train),
             seed=seed + (1 if is_train else 2),
+            pad_token_id=int(pad_token_id or 0),
         )
 
     num_labels: int | None = None

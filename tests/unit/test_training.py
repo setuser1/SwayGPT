@@ -13,9 +13,12 @@ import json
 import math
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import torch
+from torch import nn
+from torch.nn import functional as F
 from transformers import GPT2Config, GPT2LMHeadModel
 
 from dynamic_gpt2.config import DynamicConfig
@@ -31,14 +34,14 @@ sys.path.insert(0, str(REPO / "evaluation"))
 # ---------------------------------------------------------------------------
 
 
-def _gpt2_config(vocab: int = 64, seq: int = 8) -> GPT2Config:
+def _gpt2_config(vocab: int = 64, seq: int = 8, layers: int = 1) -> GPT2Config:
     """A tiny GPT-2 topology: integration stays fast and deterministic."""
     return GPT2Config(
         vocab_size=vocab,
         n_positions=seq,
         n_ctx=seq,
         n_embd=16,
-        n_layer=1,
+        n_layer=layers,
         n_head=2,
         bos_token_id=1,
         eos_token_id=1,
@@ -641,3 +644,375 @@ def test_private_instrumentation_wrappers_delegate_and_record():
     order = torch.tensor([[[0.0, 1.0], [1.0, 0.0]]])
     assert _order_call(lambda batch: order, recorder, None, 2) is order
     assert recorder.order_counts == [1, 1]
+
+
+# ---------------------------------------------------------------------------
+# V2-B verification: sentiment auxiliary loss (canonical output contract)
+# ---------------------------------------------------------------------------
+
+
+class _StubSentimentModel(nn.Module):
+    """Minimal LM whose forward result is supplied by the test.
+
+    The stub keeps a single mechanism parameter so the optimizer has something
+    to update, exposes a constant frozen checksum, and records forwarded
+    keyword arguments so the test can verify the trainer never hands
+    ``sentiment_labels`` to the model (that would double-add the aux term).
+    """
+
+    def __init__(self, **output_fields) -> None:
+        super().__init__()
+        self.probe = nn.Parameter(torch.zeros(1))
+        self.output_fields = output_fields
+        self.calls: list[dict] = []
+
+    @property
+    def wrapped_modules(self):
+        return ()
+
+    def parameter_checksum(self) -> str:
+        return "stub-frozen-base"
+
+    def forward(self, input_ids, attention_mask=None, labels=None, **kwargs):
+        self.calls.append(dict(kwargs))
+        fields = dict(self.output_fields)
+        fields["loss"] = fields["loss"] + self.probe.sum() * 0
+        return SimpleNamespace(**fields)
+
+
+def _stub_batch(with_sentiment: bool = True) -> dict:
+    ids = torch.tensor([[2, 3, 4]])
+    batch = {
+        "input_ids": ids,
+        "labels": ids.clone(),
+        "attention_mask": torch.ones_like(ids),
+    }
+    if with_sentiment:
+        batch["sentiment_labels"] = torch.tensor([0])
+    return batch
+
+
+def _aux_logits() -> torch.Tensor:
+    """Logits whose CE for label 0 is distinct from the competing logits."""
+    return torch.tensor([[2.0, -1.0]])
+
+
+def _competing_logits() -> torch.Tensor:
+    return torch.tensor([[0.0, 5.0]])
+
+
+def test_model_sentiment_loss_is_preferred_and_never_added_twice():
+    from dynamic_gpt2.training import Stage0Trainer
+
+    config = DynamicConfig(seed=101, enable_sentiment=True, sentiment_aux_weight=0.3)
+    raw_aux = F.cross_entropy(_aux_logits(), torch.tensor([0]))
+    weighted_aux = 0.3 * raw_aux  # model already owns this term in output.loss
+    model = _StubSentimentModel(
+        loss=torch.tensor(1.0) + weighted_aux,
+        logits=torch.zeros(1, 3, 5),
+        sentiment_loss=weighted_aux,
+        sentiment_logits=_competing_logits(),  # must be ignored when loss exists
+    )
+
+    result = Stage0Trainer(model, config).step(_stub_batch())
+
+    assert "sentiment" in result.components
+    assert result.components["sentiment"] == pytest.approx(float(weighted_aux))
+    assert result.loss == pytest.approx(float(1.0 + weighted_aux), rel=1e-6)
+    assert sum(result.components.values()) - result.loss == pytest.approx(
+        float(weighted_aux)
+    )
+    plain = Stage0Trainer(
+        _StubSentimentModel(
+            loss=torch.tensor(1.0) + weighted_aux,
+            logits=torch.zeros(1, 3, 5),
+        ),
+        config,
+    ).step(_stub_batch())
+    assert result.loss == pytest.approx(plain.loss, rel=1e-6)
+
+
+def test_sentiment_logits_fallback_adds_exactly_one_weighted_ce():
+    from dynamic_gpt2.training import Stage0Trainer
+
+    config = DynamicConfig(seed=102, enable_sentiment=True, sentiment_aux_weight=0.25)
+    model = _StubSentimentModel(
+        loss=torch.tensor(1.0),
+        logits=torch.zeros(1, 3, 5),
+        sentiment_logits=_aux_logits(),
+    )
+
+    result = Stage0Trainer(model, config).step(_stub_batch())
+
+    expected = 0.25 * float(F.cross_entropy(_aux_logits(), torch.tensor([0])))
+    assert result.components["sentiment"] == pytest.approx(expected)
+    assert result.loss == pytest.approx(sum(result.components.values()), rel=1e-6)
+
+
+def test_sentiment_aux_is_absent_when_the_flag_is_off():
+    from dynamic_gpt2.training import Stage0Trainer
+
+    config = DynamicConfig(seed=103, enable_sentiment=False, sentiment_aux_weight=0.5)
+    fields = dict(
+        loss=torch.tensor(1.0),
+        logits=torch.zeros(1, 3, 5),
+        sentiment_loss=torch.tensor(4.0),
+        sentiment_logits=_competing_logits(),
+    )
+    with_aux_fields = Stage0Trainer(_StubSentimentModel(**fields), config).step(
+        _stub_batch()
+    )
+    plain = Stage0Trainer(
+        _StubSentimentModel(loss=torch.tensor(1.0), logits=torch.zeros(1, 3, 5)),
+        config,
+    ).step(_stub_batch())
+
+    assert "sentiment" not in with_aux_fields.components
+    assert with_aux_fields.components == plain.components
+    assert with_aux_fields.loss == plain.loss
+
+
+def test_sentiment_aux_is_skipped_when_batch_has_no_sentiment_labels():
+    from dynamic_gpt2.training import Stage0Trainer
+
+    config = DynamicConfig(seed=104, enable_sentiment=True, sentiment_aux_weight=0.5)
+    model = _StubSentimentModel(
+        loss=torch.tensor(1.0),
+        logits=torch.zeros(1, 3, 5),
+        sentiment_loss=torch.tensor(4.0),
+        sentiment_logits=_competing_logits(),
+    )
+
+    result = Stage0Trainer(model, config).step(_stub_batch(with_sentiment=False))
+
+    assert "sentiment" not in result.components
+    assert result.loss == pytest.approx(sum(result.components.values()), rel=1e-6)
+
+
+def test_trainer_does_not_pass_sentiment_labels_into_the_model_forward():
+    from dynamic_gpt2.training import Stage0Trainer
+
+    config = DynamicConfig(seed=105, enable_sentiment=True, sentiment_aux_weight=0.5)
+    model = _StubSentimentModel(
+        loss=torch.tensor(1.0),
+        logits=torch.zeros(1, 3, 5),
+        sentiment_loss=torch.tensor(0.2),
+    )
+
+    Stage0Trainer(model, config).step(_stub_batch())
+
+    assert len(model.calls) == 1
+    assert "sentiment_labels" not in model.calls[0]
+
+
+def test_non_finite_model_sentiment_loss_skips_the_optimizer_update():
+    from dynamic_gpt2.training import Stage0Trainer
+
+    config = DynamicConfig(seed=106, enable_sentiment=True, sentiment_aux_weight=0.5)
+    model = _StubSentimentModel(
+        loss=torch.tensor(1.0),
+        logits=torch.zeros(1, 3, 5),
+        sentiment_loss=torch.tensor(float("nan")),
+    )
+
+    result = Stage0Trainer(model, config).step(_stub_batch())
+
+    assert "sentiment" in result.components
+    assert result.finite is False
+    assert result.updated is False
+
+
+def test_real_sentiment_model_step_keeps_loss_equal_to_components_and_checksum():
+    from dynamic_gpt2.training import Stage0Trainer
+
+    config = DynamicConfig(seed=107, enable_sentiment=True, sentiment_aux_weight=0.2)
+    model = _model(config)
+    before = model.parameter_checksum()
+    batch = _batch()
+    batch["sentiment_labels"] = torch.tensor([0, 1])
+
+    result = Stage0Trainer(model, config).step(batch)
+
+    assert result.finite
+    assert "sentiment" in result.components
+    assert result.components["sentiment"] >= 0.0
+    assert result.loss == pytest.approx(sum(result.components.values()), rel=1e-5)
+    assert model.parameter_checksum() == before
+
+
+# ---------------------------------------------------------------------------
+# V2-B verification: Stage 1 selective unfreezing
+# ---------------------------------------------------------------------------
+
+
+def _layered_model(config: DynamicConfig, layers: int = 3) -> DynamicGPT2Model:
+    torch.manual_seed(1234)
+    return DynamicGPT2Model(
+        config, checkpoint=None, gpt2_config=_gpt2_config(layers=layers)
+    )
+
+
+def _noncheckpoint_trainable(module, model: DynamicGPT2Model) -> list[str]:
+    """Trainable parameter names excluding shared frozen checkpoint tensors."""
+    base_ids = {id(param) for param in model.base.parameters()}
+    return [
+        name
+        for name, param in module.named_parameters()
+        if param.requires_grad and id(param) not in base_ids
+    ]
+
+
+def test_stage1_unfreezes_only_top_block_mechanisms_and_preserves_the_base():
+    from dynamic_gpt2.training import Stage0Trainer
+
+    config = DynamicConfig(
+        seed=108, enable_stage1=True, stage1_unfreeze_top_n=1
+    )
+    model = _layered_model(config)
+    trainer = Stage0Trainer(model, config)
+
+    changed = trainer.enable_stage1_unfreeze()
+
+    assert all(not param.requires_grad for param in model.base.parameters())
+    for module in (model.wte, model.wpe, model.ln_f, model.h[0], model.h[1]):
+        assert _noncheckpoint_trainable(module, model) == []
+    assert _noncheckpoint_trainable(model.h[2], model)
+    assert any(
+        name.startswith(("wte.", "wpe.", "ln_f.", "h.0.", "h.1."))
+        for name in changed
+    )
+    optimizer_ids = {id(param) for param in trainer.optimizer.param_groups[0]["params"]}
+    assert optimizer_ids == {
+        id(param) for param in model.parameters() if param.requires_grad
+    }
+
+    top_before = [
+        param.detach().clone()
+        for name, param in model.h[2].named_parameters()
+        if param.requires_grad and not any(param is base for base in model.base.parameters())
+    ]
+    checksum = model.parameter_checksum()
+    batch = _batch()
+    batch["sentiment_labels"] = torch.tensor([0, 1])
+    result = trainer.step(batch)
+
+    assert result.finite
+    assert model.parameter_checksum() == checksum
+    top_after = [
+        param.detach()
+        for name, param in model.h[2].named_parameters()
+        if param.requires_grad and not any(param is base for base in model.base.parameters())
+    ]
+    assert any(
+        not torch.equal(old, new) for old, new in zip(top_before, top_after)
+    )
+
+
+def test_stage1_aliases_select_the_requested_number_of_top_blocks():
+    from dynamic_gpt2.training import Stage0Trainer, stage1_selective_unfreeze
+
+    config = DynamicConfig(
+        seed=109, enable_stage1=True, stage1_unfreeze_top_n=2
+    )
+    via_module = _layered_model(config)
+    via_method = _layered_model(config)
+
+    module_changed = stage1_selective_unfreeze(Stage0Trainer(via_module, config))
+    method_changed = Stage0Trainer(via_method, config).stage1_unfreeze()
+
+    assert any(name.startswith("h.0.") for name in module_changed)
+    assert {name.split(".")[0] for name in module_changed} == {
+        name.split(".")[0] for name in method_changed
+    }
+    for model in (via_module, via_method):
+        assert all(not param.requires_grad for param in model.base.parameters())
+        assert _noncheckpoint_trainable(model.h[0], model) == []
+        assert _noncheckpoint_trainable(model.h[1], model)
+        assert _noncheckpoint_trainable(model.h[2], model)
+
+
+def test_stage1_is_a_no_op_unless_enabled_with_a_positive_top_n():
+    from dynamic_gpt2.training import Stage0Trainer
+
+    for overrides in ({"enable_stage1": False, "stage1_unfreeze_top_n": 1},
+                      {"enable_stage1": True, "stage1_unfreeze_top_n": 0}):
+        config = DynamicConfig(seed=110, **overrides)
+        model = _layered_model(config)
+        trainer = Stage0Trainer(model, config)
+        before = {
+            id(param) for param in model.parameters() if param.requires_grad
+        }
+
+        assert trainer.enable_stage1_unfreeze() == []
+        assert {
+            id(param) for param in model.parameters() if param.requires_grad
+        } == before
+
+
+def test_stage1_rejects_top_n_larger_than_the_block_count():
+    from dynamic_gpt2.training import Stage0Trainer
+
+    config = DynamicConfig(
+        seed=111, enable_stage1=True, stage1_unfreeze_top_n=4
+    )
+    trainer = Stage0Trainer(_layered_model(config), config)
+
+    with pytest.raises(ValueError, match="exceeds"):
+        trainer.enable_stage1_unfreeze()
+
+
+# ---------------------------------------------------------------------------
+# V2-B verification: original invariants still hold with sentiment enabled
+# ---------------------------------------------------------------------------
+
+
+def test_sentiment_step_keeps_kd_off_bptt_truncated_and_checksum_unchanged():
+    from dynamic_gpt2.training import Stage0Trainer
+
+    config = DynamicConfig(seed=112, enable_sentiment=True, sentiment_aux_weight=0.2)
+    model = _model(config)
+    trainer = Stage0Trainer(model, config)
+    before = model.parameter_checksum()
+    batch = _batch()
+    batch["sentiment_labels"] = torch.tensor([0, 1])
+
+    for _ in range(2):
+        result = trainer.step(batch)
+        assert result.finite
+        assert "kd" not in result.components
+        assert trainer.teacher is None
+        for wrapper in model.wrapped_modules:
+            for name in wrapper.state_keys():
+                manager = wrapper.state_for(name)
+                assert manager.S.requires_grad is False
+                assert manager.S.grad_fn is None
+                assert manager.B_prev.grad_fn is None
+
+    assert model.parameter_checksum() == before
+
+
+def test_sentiment_step_counts_and_repairs_nan_in_both_state_buffers():
+    from dynamic_gpt2.training import Stage0Trainer
+
+    config = DynamicConfig(seed=113, enable_sentiment=True, sentiment_aux_weight=0.2)
+    model = _model(config)
+    model(_batch()["input_ids"][:, :1])  # materialize fp32 state buffers
+    manager = model.wte.state_for("weight")
+    with torch.no_grad():
+        manager.S = manager.S.detach().clone()
+        manager.B_prev = manager.B_prev.detach().clone()
+        manager.S[0, 0, 0] = float("nan")
+        manager.B_prev[0, 0, 0] = float("inf")
+    batch = _batch()
+    batch["sentiment_labels"] = torch.tensor([0, 1])
+    before = model.parameter_checksum()
+    trainer = Stage0Trainer(model, config)
+    result = trainer.step(batch)
+
+    assert result.metrics["nan_count"] >= 2
+    assert trainer.counters["nan_count"] >= 2
+    assert result.finite is True
+    assert result.updated is True
+    assert bool(torch.isfinite(manager.S).all())
+    assert bool(torch.isfinite(manager.B_prev).all())
+    assert model.parameter_checksum() == before
