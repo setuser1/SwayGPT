@@ -23,3 +23,14 @@ Status: design shape chosen, no code or spec delta yet. Current plan execution (
 - Strongest results used task-specific examples and a search process; simpler approaches added an inference pass without reliable gains.
 - Those methods select/combine adjustments learned in advance; they do not create new abilities from nothing.
 - Relevance to this project: our mechanism differs (per-token stochastic weight-conditioned shifts, no task-example search), so these results cannot be assumed to transfer. They reinforce the requirement to measure, not claim, improvements in the §10 ablation matrix.
+
+## Iteration strategy for testing adaptive-AI benefits (human direction, 2026-11-29)
+
+The human wants multiple adaptive methods compared, not a single configuration declared a win. Planned comparison axes (extensions of base spec §10; none implemented yet):
+1. Baselines and ablations: unmodified foundation model; collective-only; adaptive-neurons-only; both; random vs hybrid direction; retention on/off; reverse-bias on/off; fixed vs randomized operation order.
+2. Mechanism variants: offset distribution family (truncated normal vs bounded uniform/beta); lambda attenuation sweep; operation-pair policies; learned vs fixed direction gate; state-retention gate.
+3. Additive sentiment pathway on/off once its definition is settled (see `SPEC-sentiment-additive.md`).
+4. External-method comparator: a Transformer²-style select/combine pre-learned adjustments approach, to distinguish on-the-fly modulation from search-based adaptation.
+5. Evaluation discipline: matched parameter count AND matched inference compute/memory; multiple seeds; held-out LM loss/perplexity; reasoning benchmarks if any "intelligence" claim is made; report negative and unstable results alongside positive ones.
+
+No superiority claim is valid until this matrix produces evidence.
