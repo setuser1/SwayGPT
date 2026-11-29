@@ -210,6 +210,31 @@ def test_same_config_is_reproducible_and_apply_is_deterministic():
 
 
 @pytest.mark.parametrize(
+    ("case", "pair", "order"),
+    [
+        ("sqrt-unselected", [[0, 2]], [[0, 1]]),  # add, mul
+        ("sqrt-selected", [[0, 4]], [[0, 1]]),  # add, sqrt
+        ("inv-selected", [[0, 3]], [[0, 1]]),  # add, inv
+    ],
+)
+def test_backward_at_zero_is_finite_with_sqrt_selected_or_unselected(
+    case, pair, order
+):
+    """The unused sqrt branch must not leak NaN into w.grad at w == 0."""
+    transformer = DynamicWeightTransformer(DynamicConfig(), (1,))
+    _set_c(transformer, add=1.0, mul=3.0)
+    w = torch.zeros(1, 1, requires_grad=True)
+
+    z = transformer.apply(
+        w, torch.tensor(pair), torch.tensor(order), transformer.operation_c
+    )
+    z.sum().backward()
+
+    assert torch.isfinite(z).all()
+    assert torch.isfinite(w.grad).all(), f"{case}: non-finite gradient at w=0"
+
+
+@pytest.mark.parametrize(
     ("pair", "order", "message"),
     [
         (torch.tensor([[0, 1, 2]]), torch.tensor([[0, 1]]), "pair"),

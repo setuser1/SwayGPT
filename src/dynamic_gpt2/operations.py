@@ -106,7 +106,12 @@ class DynamicWeightTransformer(nn.Module):
             w - c,  # sub
             w * c,  # mul
             torch.sign(w) / (w.abs() + eps),  # inv: documented epsilon floor
-            torch.sign(w) * torch.sqrt(w.abs()),  # sqrt: signed, real for w<0
+            # sqrt: forward is exactly sign(w)*sqrt(|w|) for every w (0 -> 0).
+            # The sentinel replaces only the input to sqrt at w == 0, where
+            # sign(0)=0 zeroes the result either way; it keeps sqrt'(0)*0 from
+            # producing 0/0=NaN in w.grad (also through unselected branches).
+            torch.sign(w)
+            * torch.sqrt(torch.where(w == 0, torch.ones_like(w), w).abs()),
         )
         out = candidates[0]
         for index in range(1, _NUM_OPS):
