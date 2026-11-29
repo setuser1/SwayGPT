@@ -1,0 +1,89 @@
+# Provisional implementation decisions (our calls — not human decisions)
+
+Status: **provisional and reversible**. Every call below was made by the
+implementing agent so the plan in `docs/superpowers/plans/2026-11-29-dynamic-gpt2.md`
+could be executed. **None of these were approved, requested, or decided by the
+human.** They are recorded here, rather than silently folded into the code, so
+that a reviewer can overturn them.
+
+## Human decisions on record (shown only for contrast)
+
+- The weight-range override, Variant A — reinitialize every unique parameter
+  from `Uniform(-20, 20)` — is a **human decision**
+  (`spec/SPEC-weight-range-override.md`).
+- The clarification that `W_def` is the operating point and dynamics learn a
+  *shift* relative to it (base spec §2.7 / Open Question 4) is a **human
+  decision** (`spec/SPEC-dynamic-gpt2.md`).
+
+All other open questions in §19 of the base spec were answered by the calls
+below. Each item is marked as our call.
+
+## Calls on the base spec's open questions
+
+### Q1 — scalar `w_j` for an input neuron
+**Our call (provisional, not a human decision):** For a tensor `P`, the input
+neurons are the indices of the last dimension, and `w_j = RMS(P[..., j])`.
+Embeddings use row-wise RMS; LayerNorm uses its 1-D weight directly.
+
+### Q2 — scope of the shared direction `d_t`
+**Our call (provisional, not a human decision):** Per module instance — one
+direction draw per module, token, and batch element, shared by every neuron in
+that module (not per layer, not model-wide).
+
+### Q3 — magnitude of `G_t`
+**Our call (provisional, not a human decision):** Keep the exact equation with
+`lambda_bias = 1.0`. Attenuation is exposed in config as `lambda_bias` but is
+**off** by default; any non-unit value is a deviation that must be logged.
+
+### Q5 — when `B_t` is removed from state
+**Our call (provisional, not a human decision):** Retained state `S` includes
+the bias. The previous bias is removed at the next token via `R = S − B_prev`,
+exactly as written in base spec §2.7.
+
+### Q6 — which parameters count as neurons
+**Our call (provisional, not a human decision):** LayerNorm weight and bias and
+the embedding tables are included; all affine parameters are dynamic neurons.
+Buffers (causal mask, position ids) are never neurons.
+
+### Q8 — direction features `h_t`
+**Our call (provisional, not a human decision):** `h_t = [mean(X_t), G_t/D,
+||X_t||₂]`, computed from the current token only.
+
+### Q9 — source of add/sub parameter `c`
+**Our call (provisional, not a human decision):** `c = tanh(X_j) · s_j`, with a
+learned per-element `s_j` separate from `W_def`.
+
+### Q10 — discrete estimator
+**Our call (provisional, not a human decision):** Straight-through
+Gumbel-Softmax with an entropy bonus (`entropy_beta = 0.01`). A temperature
+schedule is available but off by default (`temperature = 1.0`,
+`temperature_min = 0.1`); REINFORCE with a baseline is held in reserve.
+
+### Q11 — state indexing under KV cache
+**Our call (provisional, not a human decision):** State is Markov per batch
+sequence — only the previous token's state is retained, not a per-absolute-
+position history. This differs from the base spec's absolute-position sketch.
+
+### Q12 — "generation quality"
+**Our call (provisional, not a human decision):** Held-out LM loss plus a fixed
+prompt-completion smoke test. Human evaluation is deferred, not silently
+replaced by a superiority claim.
+
+## Knowledge distillation (KD) note
+
+**Our call (provisional, not a human decision):** KD from the original GPT-2 is
+optional and **off by default** (`enable_kd = False`). The student base is the
+reinitialized `Uniform(-20, 20)` checkpoint, so a KD signal from the original
+model is not a sensible default gate; LM loss is primary. Turning KD on remains
+available as an experimental condition and must be reported explicitly.
+
+## Not our calls
+
+- Q4 is already resolved by the human clarification (above); we made no call.
+- Q7 (tied `wte`/LM-head storage) is pinned by the plan's review focus to a
+  single shared dynamic state and a tying test (Task 8); this is an
+  implementation constraint from the plan, not a human decision and not a new
+  call invented here.
+- Nothing in this file grants approval to change the exact equations in §2 of
+  the base spec. Any change to a call above must be recorded here with a date
+  and a reason.

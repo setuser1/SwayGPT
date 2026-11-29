@@ -1,0 +1,19 @@
+# Default configuration for the dynamic-neuron GPT-2 (Task 0).
+# Values mirror DynamicConfig in src/dynamic_gpt2/config.py exactly.
+low: -1.0
+high: 1.0
+sigma_min: 0.01
+sigma_max: 0.5
+k_mu: 1.0
+k_sigma: 1.0
+epsilon: 0.05
+entropy_beta: 0.01
+rho: 1.0
+weight_clamp: 1000.0
+# Bare "1e-6" is a string in YAML 1.1; the decimal point forces a float.
+inverse_eps: 1.0e-6
+temperature: 1.0
+temperature_min: 0.1
+seed: 0
+lambda_bias: 1.0
+enable_kd: false
