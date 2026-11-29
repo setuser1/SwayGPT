@@ -106,7 +106,8 @@ to execute Task 10 and are reversible.
 - **Ablation axes:** "random direction" is spec §7 Stage A (`q = 0`, `p = 0.5`,
   exact fair coin) and "hybrid" is Stage B (learned `q` with an entropy floor).
   Collective-only disables the adaptive path via an identity two-operation
-  transform and a zero drift clamp; adaptive-only zeroes the collective bias;
+  transform and leaves `rho` (retention) untouched, so it changes exactly one
+  mechanism; adaptive-only zeroes the collective bias;
   retention-off sets the drift clamp to zero; reverse-bias-off passes a zero
   `B_prev` into §2.7; fixed order always uses `(0, 1)`. The baseline row
   "both" also stands for the spec's hybrid-direction / retention-on /

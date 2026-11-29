@@ -140,9 +140,9 @@ def apply_ablation(model: DynamicGPT2Model, condition: AblationCondition) -> Dyn
             for transformer in wrapper.transformers.values():
                 transformer.apply = _identity_transform
         for manager in wrapper.state_managers.values():
-            # Retention-off and collective-only both rebuild from W_def with a
-            # zero retained shift; the latter disables the adaptive path too.
-            if not condition.retention or not condition.adaptive:
+            # Retention is its own axis: only retention_off changes rho.  The
+            # identity transform disables adaptive neurons without touching it.
+            if not condition.retention:
                 manager.rho = 0.0
             if not condition.reverse_bias:
                 manager.transition = _no_reverse_transition(manager)

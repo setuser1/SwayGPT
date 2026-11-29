@@ -14,9 +14,11 @@ loaded when ``config.enable_kd`` is explicitly true.
 The model advances one token at a time and its state buffers retain grad graphs
 (BPTT style).  This harness truncates them at both ends of every ``step`` so a
 long training run cannot accumulate an unbounded graph, counts non-finite
-elements (§8) and repairs corrupt state with ``W_def`` before skipping the
-optimizer update.  All logging counters required by §8 are returned per step
-and accumulated in :attr:`Stage0Trainer.counters`.
+elements in **both** §2.7 buffers (§8) and repairs them before they can enter a
+forward (``S`` with ``W_def``, the ``B_prev`` bias with zero), skipping the
+optimizer update if a forward still produces non-finite values.  All logging
+counters required by §8 are returned per step and accumulated in
+:attr:`Stage0Trainer.counters`.
 """
 
 from __future__ import annotations
@@ -230,65 +232,68 @@ def _record_mechanisms(model: Any, recorder: _Recorder):
         (OperationOrderSelector, "forward", _order_call),
     )
     class_patches: list[tuple[Any, str, Callable]] = []
-    for cls, name, call in classes:
-        original = cls.__dict__[name]
-        class_patches.append((cls, name, original))
-
-        if call is _collective_call:
-
-            def forward(self, x, mask=None, _call=call, _original=original):
-                return _call(_original, recorder, self, x, mask)
-
-        elif call is _direction_call:
-
-            def forward(self, h, _call=call, _original=original):
-                return _call(_original, recorder, self, h)
-
-        elif call is _pair_call:
-
-            def forward(self, _call=call, _original=original):
-                return _call(_original, recorder, self)
-
-        else:
-
-            def forward(self, batch, _call=call, _original=original):
-                return _call(_original, recorder, self, batch)
-
-        setattr(cls, name, forward)
-
     instance_patches: list[tuple[Any, str, Callable]] = []
-    for wrapper in model.wrapped_modules:
-        objects = [wrapper.collective, wrapper.collective.direction_selector]
-        objects.extend(wrapper.pair_selectors.values())
-        objects.extend(wrapper.order_selectors.values())
-        for obj in objects:
-            for cls, name, call in classes:
-                if not isinstance(obj, cls) or name not in obj.__dict__:
-                    continue
-                original = obj.__dict__[name]
-                if call is _collective_call:
-
-                    def patched(x, mask=None, _call=call, _original=original):
-                        return _call(_original, recorder, None, x, mask)
-
-                elif call is _direction_call:
-
-                    def patched(h, _call=call, _original=original):
-                        return _call(_original, recorder, None, h)
-
-                elif call is _pair_call:
-
-                    def patched(_call=call, _original=original):
-                        return _call(_original, recorder, None)
-
-                else:
-
-                    def patched(batch, _call=call, _original=original):
-                        return _call(_original, recorder, None, batch)
-
-                obj.__dict__[name] = patched
-                instance_patches.append((obj, name, original))
     try:
+        # Setup itself can fail (e.g. a broken model); every patch installed
+        # before the failure must still be restored, so the whole setup lives
+        # inside the try and each original is recorded only after installation.
+        for cls, name, call in classes:
+            original = cls.__dict__[name]
+
+            if call is _collective_call:
+
+                def forward(self, x, mask=None, _call=call, _original=original):
+                    return _call(_original, recorder, self, x, mask)
+
+            elif call is _direction_call:
+
+                def forward(self, h, _call=call, _original=original):
+                    return _call(_original, recorder, self, h)
+
+            elif call is _pair_call:
+
+                def forward(self, _call=call, _original=original):
+                    return _call(_original, recorder, self)
+
+            else:
+
+                def forward(self, batch, _call=call, _original=original):
+                    return _call(_original, recorder, self, batch)
+
+            setattr(cls, name, forward)
+            class_patches.append((cls, name, original))
+
+        for wrapper in model.wrapped_modules:
+            objects = [wrapper.collective, wrapper.collective.direction_selector]
+            objects.extend(wrapper.pair_selectors.values())
+            objects.extend(wrapper.order_selectors.values())
+            for obj in objects:
+                for cls, name, call in classes:
+                    if not isinstance(obj, cls) or name not in obj.__dict__:
+                        continue
+                    original = obj.__dict__[name]
+                    if call is _collective_call:
+
+                        def patched(x, mask=None, _call=call, _original=original):
+                            return _call(_original, recorder, None, x, mask)
+
+                    elif call is _direction_call:
+
+                        def patched(h, _call=call, _original=original):
+                            return _call(_original, recorder, None, h)
+
+                    elif call is _pair_call:
+
+                        def patched(_call=call, _original=original):
+                            return _call(_original, recorder, None)
+
+                    else:
+
+                        def patched(batch, _call=call, _original=original):
+                            return _call(_original, recorder, None, batch)
+
+                    obj.__dict__[name] = patched
+                    instance_patches.append((obj, name, original))
         yield
     finally:
         for obj, name, original in reversed(instance_patches):
@@ -372,6 +377,41 @@ class Stage0Trainer:
                 if manager.B_prev is not None:
                     manager.B_prev = manager.B_prev.detach()
 
+    @torch.no_grad()
+    def _sanitize_state(self) -> int:
+        """Count and repair non-finite state buffers *before* a forward pass.
+
+        §8 requires an isfinite check per step with offending elements replaced
+        by ``W_def``. Both buffers are checked: a corrupt ``B_prev`` must not
+        silently enter the next §2.7 reconstruction. ``B_prev`` is a bias, so
+        its replacement value is zero rather than a weight.
+        """
+        count = 0
+        for wrapper in self.model.wrapped_modules:
+            for name in wrapper.state_keys():
+                manager = wrapper.state_for(name)
+                s = manager.S
+                if s is not None and s.numel():
+                    bad = ~torch.isfinite(s)
+                    count += int(bad.sum().item())
+                    if bool(bad.any()):
+                        default = torch.broadcast_to(
+                            wrapper._default[name].to(
+                                dtype=torch.float32, device=s.device
+                            ),
+                            s.shape,
+                        )
+                        manager.S = torch.where(bad, default.detach(), s.detach())
+                bias = manager.B_prev
+                if bias is not None and bias.numel():
+                    bad = ~torch.isfinite(bias)
+                    count += int(bad.sum().item())
+                    if bool(bad.any()):
+                        manager.B_prev = torch.where(
+                            bad, torch.zeros_like(bias.detach()), bias.detach()
+                        )
+        return count
+
     def _entropy_term(self, recorder: _Recorder, zero: torch.Tensor) -> torch.Tensor:
         if not recorder.p_tensors:
             return zero
@@ -389,7 +429,7 @@ class Stage0Trainer:
         """Return stability/drift tensors, state records and counter maxima."""
         stability_terms: list[torch.Tensor] = []
         drift_terms: list[torch.Tensor] = []
-        records: list[tuple[Any, torch.Tensor, torch.Tensor]] = []
+        records: list[tuple[Any, torch.Tensor, torch.Tensor, torch.Tensor]] = []
         max_abs_z = 0.0
         max_abs_delta = 0.0
         for wrapper in self.model.wrapped_modules:
@@ -403,7 +443,7 @@ class Stage0Trainer:
                 delta = z - default
                 stability_terms.append(z.pow(2).mean())
                 drift_terms.append(delta.pow(2).mean())
-                records.append((manager, z, default))
+                records.append((manager, z, default, manager.B_prev))
                 z_det = z.detach()
                 max_abs_z = max(max_abs_z, float(z_det.abs().max()))
                 max_abs_delta = max(max_abs_delta, float(delta.detach().abs().max()))
@@ -440,16 +480,25 @@ class Stage0Trainer:
 
     @staticmethod
     def _repair_states(records: Sequence) -> None:
-        """Replace non-finite state entries with ``W_def`` (§8 safeguard)."""
-        for manager, z, default in records:
+        """Repair both state buffers after a non-finite forward (§8).
+
+        ``S`` entries become ``W_def``; ``B_prev`` is a bias and becomes zero.
+        """
+        for manager, z, default, bias in records:
             safe_z = z.detach()
-            clean = torch.where(torch.isfinite(safe_z), safe_z, default.detach())
-            manager.S = clean
+            manager.S = torch.where(
+                torch.isfinite(safe_z), safe_z, default.detach()
+            )
+            safe_bias = bias.detach()
+            manager.B_prev = torch.where(
+                torch.isfinite(safe_bias), safe_bias, torch.zeros_like(safe_bias)
+            )
 
     def step(self, batch: Any) -> StepResult:
         """Run one truncated training step and return its loss and counters."""
         input_ids, labels, attention_mask = coerce_batch(batch)
         self._truncate_state()  # cut BPTT from the previous step
+        pre_nan = self._sanitize_state()  # repair/count both buffers before use
         self.optimizer.zero_grad(set_to_none=True)
 
         recorder = _Recorder(self.config)
@@ -474,9 +523,10 @@ class Stage0Trainer:
             components["kd"] = float(kd.detach())
         total = lm + entropy + stability + drift + (kd if kd is not None else zero)
 
-        nan_count = recorder.nan_count
-        for _manager, z, _default in records:
+        nan_count = recorder.nan_count + pre_nan
+        for _manager, z, _default, bias in records:
             nan_count += int((~torch.isfinite(z)).sum().item())
+            nan_count += int((~torch.isfinite(bias)).sum().item())
         nan_count += int((~torch.isfinite(logits)).sum().item())
 
         finite = bool(torch.isfinite(total)) and all(

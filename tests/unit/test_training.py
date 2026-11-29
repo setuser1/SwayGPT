@@ -338,7 +338,7 @@ def test_apply_ablation_patches_only_the_target_mechanism():
             continue
         diff = {key for key, value in flags.items() if value != baseline_flags[key]}
         expected = {
-            "collective_only": {"adaptive_patched", "rho_disabled"},
+            "collective_only": {"adaptive_patched"},
             "adaptive_only": {"collective_patched"},
             "random_direction": {"direction_random"},
             "retention_off": {"rho_disabled"},
@@ -424,3 +424,203 @@ def test_ablation_cli_writes_results(tmp_path):
     files = list(tmp_path.glob("ablation-seed43*.json"))
     assert len(files) == 1
     assert json.loads(files[0].read_text(encoding="utf-8"))["seed"] == 43
+
+
+# ---------------------------------------------------------------------------
+# Round 1 fixes: single-mechanism ablation, all-buffer NaN repair, patch
+# restoration on setup failure, and direct helper coverage.
+# ---------------------------------------------------------------------------
+
+
+def test_collective_only_keeps_retention_enabled():
+    from ablate import AblationCondition, apply_ablation
+
+    config = DynamicConfig(seed=51)
+    model = _model(config)
+    apply_ablation(model, AblationCondition("collective_only", adaptive=False))
+
+    for wrapper in model.wrapped_modules:
+        assert all("apply" in t.__dict__ for t in wrapper.transformers.values())
+        assert all(m.rho == config.rho for m in wrapper.state_managers.values())
+
+
+def test_non_finite_b_prev_is_counted_and_does_not_contaminate_the_step():
+    from dynamic_gpt2.training import Stage0Trainer
+
+    config = DynamicConfig(seed=55)
+    model = _model(config)
+    model(_batch()["input_ids"][:, :1])  # materialize state buffers
+    manager = model.wte.state_for("weight")
+    with torch.no_grad():
+        manager.B_prev = manager.B_prev.detach().clone()
+        manager.B_prev[0, 0, 0] = float("nan")
+    trainer = Stage0Trainer(model, config)
+
+    result = trainer.step(_batch())
+
+    assert result.metrics["nan_count"] >= 1
+    assert trainer.counters["nan_count"] >= 1
+    assert result.finite is True
+    assert result.updated is True
+    assert bool(torch.isfinite(manager.S).all())
+    assert bool(torch.isfinite(manager.B_prev).all())
+
+
+def test_sanitize_state_repairs_both_buffers_and_counts_them():
+    from dynamic_gpt2.training import Stage0Trainer
+
+    config = DynamicConfig(seed=59)
+    model = _model(config)
+    model(_batch()["input_ids"][:, :1])
+    trainer = Stage0Trainer(model, config)
+    manager = model.wte.state_for("weight")
+    with torch.no_grad():
+        manager.S = manager.S.detach().clone()
+        manager.B_prev = manager.B_prev.detach().clone()
+        manager.S[0, 0, 0] = float("nan")
+        manager.B_prev[0, 0, 0] = float("inf")
+
+    count = trainer._sanitize_state()
+
+    assert count >= 2
+    assert bool(torch.isfinite(manager.S).all())
+    assert bool(torch.isfinite(manager.B_prev).all())
+
+
+def test_record_mechanisms_restores_classes_when_setup_raises():
+    from dynamic_gpt2.collective import CollectiveInputLayer, GlobalBiasDirectionSelector
+    from dynamic_gpt2.operations import OperationOrderSelector, OperationPairSelector
+    from dynamic_gpt2.training import _Recorder, _record_mechanisms
+
+    classes = (
+        CollectiveInputLayer,
+        GlobalBiasDirectionSelector,
+        OperationPairSelector,
+        OperationOrderSelector,
+    )
+    originals = {cls: cls.__dict__["forward"] for cls in classes}
+
+    class _BrokenModel:
+        @property
+        def wrapped_modules(self):
+            raise RuntimeError("setup boom")
+
+    with pytest.raises(RuntimeError, match="setup boom"):
+        with _record_mechanisms(_BrokenModel(), _Recorder(DynamicConfig())):
+            pass
+
+    for cls, original in originals.items():
+        assert cls.__dict__["forward"] is original, cls.__name__
+
+
+def test_set_seed_reproduces_python_numpy_and_torch_streams():
+    from dynamic_gpt2.training import set_seed
+
+    numpy = pytest.importorskip("numpy")
+
+    def sample():
+        return (
+            __import__("random").random(),
+            float(torch.rand(1).item()),
+            float(numpy.random.rand()),
+        )
+
+    set_seed(7)
+    first = sample()
+    set_seed(7)
+    second = sample()
+    set_seed(8)
+    third = sample()
+
+    assert first == second
+    assert first != third
+
+
+def test_step_result_to_dict_is_json_safe_and_copies_nested_values():
+    from dynamic_gpt2.training import StepResult
+
+    result = StepResult(
+        loss=1.0,
+        components={"lm": 1.0},
+        metrics={"op_counts": [1, 2], "nan_count": 0},
+        finite=True,
+        updated=True,
+    )
+
+    payload = result.to_dict()
+    json.dumps(payload)
+    result.metrics["op_counts"].append(3)
+
+    assert payload["metrics"]["op_counts"] == [1, 2]
+    assert payload["components"] == {"lm": 1.0}
+
+
+def test_get_teacher_returns_the_injected_frozen_teacher():
+    from dynamic_gpt2.training import Stage0Trainer
+
+    config = DynamicConfig(seed=63, enable_kd=True)
+    teacher = GPT2LMHeadModel(_gpt2_config()).eval()
+    trainer = Stage0Trainer(_model(config), config, teacher=teacher)
+
+    assert trainer._get_teacher(torch.device("cpu")) is teacher
+    assert teacher.training is False
+    assert all(not param.requires_grad for param in teacher.parameters())
+
+
+def test_make_batch_is_deterministic_and_shape_correct():
+    from ablate import _make_batch
+
+    first = _make_batch(64, 2, 4, 5)
+    repeated = _make_batch(64, 2, 4, 5)
+    different = _make_batch(64, 2, 4, 6)
+
+    assert first["input_ids"].shape == (2, 4)
+    assert first["labels"].shape == first["attention_mask"].shape == (2, 4)
+    assert int(first["input_ids"].min()) >= 1
+    assert int(first["input_ids"].max()) < 64
+    assert torch.equal(first["input_ids"], first["labels"])
+    assert bool((first["attention_mask"] == 1).all())
+    assert torch.equal(first["input_ids"], repeated["input_ids"])
+    assert not torch.equal(first["input_ids"], different["input_ids"])
+
+
+def test_private_instrumentation_wrappers_delegate_and_record():
+    from dynamic_gpt2.training import (
+        _Recorder,
+        _collective_call,
+        _direction_call,
+        _order_call,
+        _pair_call,
+    )
+
+    recorder = _Recorder(DynamicConfig(seed=67))
+    G = torch.ones(2, 1)
+    d = -torch.ones(2, 1)
+    B = torch.zeros(2, 1)
+    a = torch.zeros(2, 3)
+    p = torch.full((2, 1), 0.5)
+    x = torch.zeros(2, 3)
+
+    def collective(x, mask=None):
+        return G, d, B, a
+
+    def collective_bound(owner, x, mask=None):
+        return G, d, B, a
+
+    assert _collective_call(collective, recorder, None, x, None)[0] is G
+    assert _collective_call(collective_bound, recorder, object(), x, None)[0] is G
+    assert recorder.G_count == 2 and recorder.d_count == 2
+
+    def direction(h):
+        return d, p
+
+    assert _direction_call(direction, recorder, None, x)[1] is p
+    assert recorder.p_count == 1
+
+    pair = torch.tensor([[0.0, 1.0], [2.0, 3.0]])
+    assert _pair_call(lambda: pair, recorder, None) is pair
+    assert sum(recorder.op_counts) == 4
+
+    order = torch.tensor([[[0.0, 1.0], [1.0, 0.0]]])
+    assert _order_call(lambda batch: order, recorder, None, 2) is order
+    assert recorder.order_counts == [1, 1]
