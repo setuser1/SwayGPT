@@ -1,4 +1,4 @@
-"""Two-operation dynamic weight transformer with numerical safeguards (§2.6).
+"""Operation selectors and two-operation transformer with safeguards (§2.6).
 
 ``apply(e, pair, order, c)`` composes exactly two operations on the effective
 weight ``e`` and returns the transformed weight ``z`` used for one activation.
@@ -46,6 +46,138 @@ from .config import DynamicConfig
 OP_NAMES: tuple[str, ...] = ("add", "sub", "mul", "inv", "sqrt")
 _NUM_OPS = len(OP_NAMES)
 
+# The ten unordered pairs of distinct operations (Task 6). The first entry is
+# the operation applied first when the sampled order is (0, 1), the second when
+# it is (1, 0); the table never contains a repeated operation.
+PAIRS: tuple[tuple[int, int], ...] = tuple(
+    (i, j) for i in range(_NUM_OPS) for j in range(i + 1, _NUM_OPS)
+)
+NUM_PAIRS = len(PAIRS)
+# The two permutations of a selected pair: slot 0/1 of the pair runs first.
+ORDERS: tuple[tuple[int, int], ...] = ((0, 1), (1, 0))
+
+
+def _normalize_shape(shape: int | Sequence[int]) -> tuple[int, ...]:
+    """Return a positive integer shape, treating an int as one dimension."""
+    if isinstance(shape, int):
+        shape = (shape,)
+    result = tuple(int(dim) for dim in shape)
+    if any(dim <= 0 for dim in result):
+        raise ValueError(f"shape must contain positive dimensions, got {result}")
+    return result
+
+
+def _sampling_temperature(config: DynamicConfig) -> tuple[float, float]:
+    """Return ``(temperature, temperature_min)`` with the floor validated."""
+    value = float(config.temperature)
+    floor = float(config.temperature_min)
+    if not math.isfinite(value) or value <= 0.0:
+        raise ValueError("config.temperature must be finite and > 0")
+    if not math.isfinite(floor) or floor <= 0.0:
+        raise ValueError("config.temperature_min must be finite and > 0")
+    return max(value, floor), floor
+
+
+def _gumbel_noise(
+    shape: tuple[int, ...], generator: torch.Generator
+) -> torch.Tensor:
+    """Return fp32 Gumbel(0, 1) noise from a private seeded CPU generator."""
+    u = torch.rand(
+        shape, generator=generator, dtype=torch.float32, device="cpu"
+    ).clamp(min=1e-6, max=1.0 - 1e-6)
+    return -torch.log(-torch.log(u))
+
+
+class OperationPairSelector(nn.Module):
+    """Sample one distinct-operation pair per neuron (spec §2.6, Task 6).
+
+    ``logits`` is fp32 with shape ``[*shape, 10]`` and starts at zero, so all
+    ten pairs are equally likely. ``forward()`` returns *pair indices* shaped
+    ``[n_params, 2]``: fp32 values that are exactly integers in the forward
+    pass (hence valid inputs to ``DynamicWeightTransformer.apply``, which also
+    accepts the shaped ``[*shape, 2]`` layout by reshaping). Gradients are
+    routed through the soft Gumbel-Softmax (straight-through estimator).
+
+    Sampling draws fresh noise on every call from a generator seeded with
+    ``config.seed``; the global RNG is never touched. Temperature is clamped
+    to ``config.temperature_min`` and can be annealed with ``set_temperature``.
+    """
+
+    def __init__(self, config: DynamicConfig, shape: int | Sequence[int]):
+        super().__init__()
+        self.config = config
+        self.shape = _normalize_shape(shape)
+        self.numel = math.prod(self.shape)
+        self.temperature, self.temperature_min = _sampling_temperature(config)
+        self.logits = nn.Parameter(
+            torch.zeros(*self.shape, NUM_PAIRS, dtype=torch.float32)
+        )
+        self._generator = torch.Generator(device="cpu").manual_seed(config.seed)
+
+    def set_temperature(self, value: float) -> None:
+        """Set the sampling temperature, never below ``config.temperature_min``."""
+        value = float(value)
+        if not math.isfinite(value) or value <= 0.0:
+            raise ValueError("temperature must be finite and > 0")
+        self.temperature = max(value, self.temperature_min)
+
+    def forward(self) -> torch.Tensor:
+        """Return pair indices ``[n_params, 2]`` with a soft gradient path."""
+        logits = self.logits
+        noise = _gumbel_noise(tuple(logits.shape), self._generator).to(logits.device)
+        soft = torch.softmax((logits + noise) / self.temperature, dim=-1)
+        hard = nn.functional.one_hot(soft.argmax(-1), NUM_PAIRS).to(torch.float32)
+        straight = hard + (soft - soft.detach())
+        table = torch.tensor(PAIRS, dtype=torch.float32, device=logits.device)
+        return straight.reshape(self.numel, NUM_PAIRS) @ table
+
+
+class OperationOrderSelector(nn.Module):
+    """Sample the order of the two selected operations afresh every call.
+
+    ``logits`` is fp32 with shape ``[*shape, 2]`` (one per neuron/order) and
+    starts at zero. ``forward(batch)`` expands those logits to
+    ``[batch, *shape, 2]`` and draws independent Gumbel noise for every batch
+    row and neuron, so the order is resampled at every activation and never
+    shared across rows. It returns fp32 indices ``[batch, n_params, 2]`` that
+    are hard permutations ``(0, 1)`` or ``(1, 0)`` in the forward pass, with a
+    straight-through soft gradient path. The shaped ``[batch, *shape, 2]``
+    layout expected by ``DynamicWeightTransformer.apply`` is a reshape.
+
+    The private generator is seeded from ``config.seed``: identical seeds give
+    identical sequences and every call advances the generator. Temperature is
+    clamped to ``config.temperature_min`` and can be annealed.
+    """
+
+    def __init__(self, config: DynamicConfig, shape: int | Sequence[int]):
+        super().__init__()
+        self.config = config
+        self.shape = _normalize_shape(shape)
+        self.numel = math.prod(self.shape)
+        self.temperature, self.temperature_min = _sampling_temperature(config)
+        self.logits = nn.Parameter(torch.zeros(*self.shape, 2, dtype=torch.float32))
+        self._generator = torch.Generator(device="cpu").manual_seed(config.seed)
+
+    def set_temperature(self, value: float) -> None:
+        """Set the sampling temperature, never below ``config.temperature_min``."""
+        value = float(value)
+        if not math.isfinite(value) or value <= 0.0:
+            raise ValueError("temperature must be finite and > 0")
+        self.temperature = max(value, self.temperature_min)
+
+    def forward(self, batch: int) -> torch.Tensor:
+        """Return fresh order permutations ``[batch, n_params, 2]``."""
+        batch = int(batch)
+        if batch <= 0:
+            raise ValueError(f"batch must be > 0, got {batch}")
+        logits = self.logits.expand(batch, *self.shape, 2)
+        noise = _gumbel_noise(tuple(logits.shape), self._generator).to(logits.device)
+        soft = torch.softmax((logits + noise) / self.temperature, dim=-1)
+        hard = nn.functional.one_hot(soft.argmax(-1), 2).to(torch.float32)
+        straight = hard + (soft - soft.detach())
+        table = torch.tensor(ORDERS, dtype=torch.float32, device=logits.device)
+        return straight.reshape(batch, self.numel, 2) @ table
+
 
 class DynamicWeightTransformer(nn.Module):
     """Compose two caller-selected operations per neuron, fp32 and stateless.
@@ -65,11 +197,7 @@ class DynamicWeightTransformer(nn.Module):
     def __init__(self, config: DynamicConfig, shape: int | Sequence[int]):
         super().__init__()
         self.config = config
-        if isinstance(shape, int):
-            shape = (shape,)
-        self.shape = tuple(int(dim) for dim in shape)
-        if any(dim <= 0 for dim in self.shape):
-            raise ValueError(f"shape must contain positive dimensions, got {self.shape}")
+        self.shape = _normalize_shape(shape)
         self.numel = math.prod(self.shape)
 
         self.weight_clamp = float(config.weight_clamp)
