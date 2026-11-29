@@ -100,3 +100,5 @@ Ablation JSON is written to `evaluation/results/ablation-seed<N>.json`
 - `evaluation/ablate.py`, `evaluation/smoke_full_generation.py` — CLIs above.
 - `docs/superpowers/plans/2026-11-29-dynamic-gpt2.md` — execution plan
   (Tasks 0–10 complete).
+
+  *This Repository Contains AI Generated Code
