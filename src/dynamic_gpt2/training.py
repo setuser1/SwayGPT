@@ -19,6 +19,13 @@ forward (``S`` with ``W_def``, the ``B_prev`` bias with zero), skipping the
 optimizer update if a forward still produces non-finite values.  All logging
 counters required by §8 are returned per step and accumulated in
 :attr:`Stage0Trainer.counters`.
+
+When ``config.enable_sentiment`` is true, a batch carrying ``sentiment_labels``
+also contributes ``config.sentiment_aux_weight * CE(sentiment_logits, labels)``
+to the step loss.  KD remains gated off unless ``config.enable_kd`` is set and
+a teacher is available.  Stage 1 optional selective unfreezing is provided by
+:meth:`Stage0Trainer.enable_stage1_unfreeze` (a no-op unless
+``config.enable_stage1`` is set).
 """
 
 from __future__ import annotations
@@ -126,6 +133,22 @@ def coerce_batch(batch: Any) -> tuple[torch.Tensor, torch.Tensor | None, torch.T
     if mask is not None and not torch.is_tensor(mask):
         raise ValueError("attention_mask must be a tensor or None")
     return ids, labels, mask
+
+
+def _sentiment_labels_from_batch(batch: Any) -> torch.Tensor | None:
+    """Return ``sentiment_labels`` from a mapping batch, if present.
+
+    Non-mapping batches never carry sentiment labels.  A present-but-None value
+    is treated as absent; any other value must be a tensor.
+    """
+    if not isinstance(batch, dict):
+        return None
+    labels = batch.get("sentiment_labels")
+    if labels is None:
+        return None
+    if not torch.is_tensor(labels):
+        raise ValueError("sentiment_labels must be a tensor or None")
+    return labels
 
 
 class _Recorder:
@@ -506,6 +529,110 @@ class Stage0Trainer:
         )
         return self.kd_tau * kl
 
+    def _sentiment_term(
+        self, output: Any, sentiment_labels: torch.Tensor | None, zero: torch.Tensor
+    ) -> torch.Tensor | None:
+        """Weighted auxiliary sentiment CE when explicitly enabled and labeled.
+
+        ``enable_sentiment=False`` always returns ``None`` so labeled batches
+        remain backward compatible with the base Stage 0 objective.  When the
+        model exposes ``sentiment_logits`` we compute cross-entropy here; some
+        integrations may instead expose an already-computed ``sentiment_loss``,
+        which is accepted as a fallback.  A model with sentiment enabled but no
+        logits/loss attribute simply contributes no term (the pathway itself
+        may be gated off internally).
+        """
+        if not getattr(self.config, "enable_sentiment", False):
+            return None
+        if sentiment_labels is None:
+            return None
+
+        weight = float(getattr(self.config, "sentiment_aux_weight", 0.0))
+        sentiment_logits = getattr(output, "sentiment_logits", None)
+        if torch.is_tensor(sentiment_logits):
+            labels = sentiment_labels.to(sentiment_logits.device).reshape(-1).long()
+            logits = sentiment_logits.reshape(-1, sentiment_logits.shape[-1]).float()
+            if labels.numel() != logits.shape[0]:
+                raise ValueError(
+                    "sentiment_labels batch size does not match sentiment_logits"
+                )
+            return weight * F.cross_entropy(logits, labels)
+
+        aux = getattr(output, "sentiment_loss", None)
+        if torch.is_tensor(aux):
+            return weight * aux
+
+        aux = getattr(output, "aux_loss", None)
+        if torch.is_tensor(aux):
+            return weight * aux
+
+        return None
+
+    def enable_stage1_unfreeze(self) -> list[str]:
+        """Selectively unfreeze the top N transformer blocks for Stage 1.
+
+        Controlled by ``config.enable_stage1`` and
+        ``config.stage1_unfreeze_top_n``.  When disabled (the default) this is a
+        no-op and returns an empty list.  When enabled with ``N > 0``, only the
+        last N blocks in ``model.h`` keep/train their dynamic mechanism
+        parameters: lower blocks and the token/position embedding wrappers are
+        frozen, and every frozen checkpoint parameter stays frozen so the §2.1
+        checksum assertion remains valid.  This helper never unfreezes a base
+        checkpoint parameter (those live under ``model.base``).
+
+        Returns the names of parameters whose ``requires_grad`` flag changed.
+        The optimizer is rebuilt from the updated trainable parameter set.
+        """
+        if not getattr(self.config, "enable_stage1", False):
+            return []
+        count = int(getattr(self.config, "stage1_unfreeze_top_n", 0) or 0)
+        if count <= 0:
+            return []
+
+        blocks = getattr(self.model, "h", None)
+        if blocks is None:
+            raise ValueError(
+                "stage1 unfreeze requires a model with an 'h' ModuleList of blocks"
+            )
+        total = len(blocks)
+        if count > total:
+            raise ValueError(
+                f"stage1_unfreeze_top_n={count} exceeds the number of blocks ({total})"
+            )
+
+        changed: list[str] = []
+
+        def set_trainable(module: Any, prefix: str, trainable: bool) -> None:
+            for name, param in module.named_parameters():
+                if param.requires_grad == trainable:
+                    continue
+                param.requires_grad_(trainable)
+                changed.append(f"{prefix}.{name}")
+
+        # Embeddings and the final norm are frozen in Stage 1 so the top blocks
+        # carry the entire adaptation signal.  They are dynamic wrappers, not
+        # frozen checkpoint tensors, so flipping them does not touch the base.
+        for attr in ("wte", "wpe", "ln_f"):
+            module = getattr(self.model, attr, None)
+            if module is not None:
+                set_trainable(module, attr, False)
+
+        split = total - count
+        for index, block in enumerate(blocks):
+            set_trainable(block, f"h.{index}", index >= split)
+
+        if changed:
+            self._rebuild_optimizer()
+        return changed
+
+    # Short alias for callers that prefer the spec's "Stage 1" wording.
+    stage1_unfreeze = enable_stage1_unfreeze
+
+    def _rebuild_optimizer(self) -> None:
+        """Recreate the optimizer from the model's current trainable parameters."""
+        trainable = [p for p in self.model.parameters() if p.requires_grad]
+        self.optimizer = torch.optim.AdamW(trainable, lr=self.lr)
+
     @staticmethod
     def _repair_states(records: Sequence) -> None:
         """Repair both state buffers after a non-finite forward (§8).
@@ -525,6 +652,7 @@ class Stage0Trainer:
     def step(self, batch: Any) -> StepResult:
         """Run one truncated training step and return its loss and counters."""
         input_ids, labels, attention_mask = coerce_batch(batch)
+        sentiment_labels = _sentiment_labels_from_batch(batch)
         self._truncate_state()  # cut BPTT from the previous step
         pre_nan = self._sanitize_state()  # repair/count both buffers before use
         self.optimizer.zero_grad(set_to_none=True)
@@ -540,6 +668,7 @@ class Stage0Trainer:
         entropy = self._entropy_term(recorder, zero)
         stability, drift, records, max_abs_z, max_abs_delta = self._state_terms(zero)
         kd = self._kd_term(logits, input_ids, attention_mask)
+        sentiment = self._sentiment_term(output, sentiment_labels, zero)
 
         components = {
             "lm": float(lm.detach()),
@@ -549,13 +678,25 @@ class Stage0Trainer:
         }
         if kd is not None:
             components["kd"] = float(kd.detach())
-        total = lm + entropy + stability + drift + (kd if kd is not None else zero)
+        if sentiment is not None:
+            components["sentiment"] = float(sentiment.detach())
+        total = (
+            lm
+            + entropy
+            + stability
+            + drift
+            + (kd if kd is not None else zero)
+            + (sentiment if sentiment is not None else zero)
+        )
 
         nan_count = recorder.nan_count + pre_nan
         for _manager, z, _default, bias in records:
             nan_count += int((~torch.isfinite(z)).sum().item())
             nan_count += int((~torch.isfinite(bias)).sum().item())
         nan_count += int((~torch.isfinite(logits)).sum().item())
+        sentiment_logits = getattr(output, "sentiment_logits", None)
+        if torch.is_tensor(sentiment_logits):
+            nan_count += int((~torch.isfinite(sentiment_logits)).sum().item())
 
         finite = bool(torch.isfinite(total)) and all(
             math.isfinite(value) for value in components.values()
@@ -600,4 +741,15 @@ class Stage0Trainer:
         )
 
 
-__all__ = ["Stage0Trainer", "StepResult", "coerce_batch", "set_seed"]
+def stage1_selective_unfreeze(trainer: Stage0Trainer) -> list[str]:
+    """Module-level alias for :meth:`Stage0Trainer.enable_stage1_unfreeze`."""
+    return trainer.enable_stage1_unfreeze()
+
+
+__all__ = [
+    "Stage0Trainer",
+    "StepResult",
+    "coerce_batch",
+    "set_seed",
+    "stage1_selective_unfreeze",
+]
