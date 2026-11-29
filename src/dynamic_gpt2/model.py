@@ -19,6 +19,7 @@ collective bias. All original parameters are frozen and never written.
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -34,6 +35,24 @@ from .modules import DynamicParameterModule
 from .weight_range import parameter_checksum
 
 DEFAULT_CHECKPOINT = "models/gpt2-uniform20"
+
+
+def _storage_signature(tensor: torch.Tensor):
+    """Identify the storage behind a tensor for deduplicated serialization.
+
+    The frozen base is kept as a submodule for inspection while its modules are
+    also wrapped, so the same checkpoint tensor is reachable under several
+    names. Zero-length fp32 state buffers share ``data_ptr() == 0`` until the
+    first forward, so they are identified by object identity instead.
+    """
+    if tensor.numel() == 0:
+        return ("empty", id(tensor))
+    return (
+        str(tensor.device),
+        int(tensor.data_ptr()),
+        tuple(tensor.shape),
+        str(tensor.dtype),
+    )
 
 
 @dataclass
@@ -166,6 +185,94 @@ class DynamicGPT2Model(nn.Module):
         self.ln_f = DynamicParameterModule(self.base.transformer.ln_f, config)
         self.lm_head = _TiedLMHead(self.wte, self.base.lm_head)
         self._activation = ACT2FN[self.base.config.activation_function]
+
+    @property
+    def hf_config(self):
+        """The loaded ``GPT2Config``; ``self.config`` is the ``DynamicConfig``."""
+        return self.base.config
+
+    @property
+    def gpt2_config(self):
+        """Alias for :attr:`hf_config`."""
+        return self.base.config
+
+    # ------------------------------------------------------------------
+    # Deduplicated serialization
+    # ------------------------------------------------------------------
+    def named_parameters(
+        self,
+        prefix: str = "",
+        recurse: bool = True,
+        remove_duplicate: bool = True,
+    ):
+        """Yield parameters once per storage, keeping the first (canonical) name.
+
+        ``base.*`` is registered before the wrappers, so tied checkpoint weights
+        keep their checkpoint-style key and wrapper aliases are skipped.
+        """
+        seen: set = set()
+        for name, param in super().named_parameters(
+            prefix=prefix, recurse=recurse, remove_duplicate=remove_duplicate
+        ):
+            signature = _storage_signature(param)
+            if signature in seen:
+                continue
+            seen.add(signature)
+            yield name, param
+
+    def state_dict(self, *args, **kwargs):
+        """Return a state dict with one key per unique tensor storage.
+
+        Wrapping modules of the retained ``base`` makes the same frozen tensor
+        reachable both as ``base.transformer.wte.weight`` and as wrapper
+        aliases such as ``wte.module.weight``/``lm_head.module.weight``. The
+        first key wins (the ``base.*`` checkpoint name); saving and loading
+        this deduplicated dict round-trips without duplicate weights.
+        """
+        source = super().state_dict(*args, **kwargs)
+        result = type(source)()
+        seen: set = set()
+        for key, tensor in source.items():
+            signature = _storage_signature(tensor)
+            if signature in seen:
+                continue
+            seen.add(signature)
+            result[key] = tensor
+        return result
+
+    def _full_storage_aliases(self) -> dict:
+        """Map every storage to all module-tree names that reach it."""
+        aliases: dict = {}
+        for module_name, module in self.named_modules(remove_duplicate=False):
+            for collection in (module._parameters, module._buffers):
+                for local_name, tensor in collection.items():
+                    if tensor is None:
+                        continue
+                    full_name = (
+                        f"{module_name}.{local_name}" if module_name else local_name
+                    )
+                    aliases.setdefault(_storage_signature(tensor), []).append(full_name)
+        return aliases
+
+    def load_state_dict(self, state_dict, strict: bool = True, assign: bool = False):
+        """Accept deduplicated checkpoints by expanding canonical keys to aliases.
+
+        ``nn.Module.load_state_dict`` checks against every registered name, not
+        ``state_dict()``, so a checkpoint saved with deduplicated keys would
+        otherwise report the wrapper aliases as missing. First present alias
+        wins; full (non-deduplicated) checkpoints load unchanged.
+        """
+        expanded = type(state_dict)(state_dict)
+        if hasattr(state_dict, "_metadata"):
+            expanded._metadata = dict(state_dict._metadata)
+        for names in self._full_storage_aliases().values():
+            present = [name for name in names if name in state_dict]
+            if not present:
+                continue
+            value = state_dict[present[0]]
+            for name in names:
+                expanded.setdefault(name, value)
+        return super().load_state_dict(expanded, strict=strict, assign=assign)
 
     # ------------------------------------------------------------------
     # Inspection helpers

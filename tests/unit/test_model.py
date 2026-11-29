@@ -60,6 +60,13 @@ def _model(seed: int = 0, **kwargs) -> DynamicGPT2Model:
     )
 
 
+def _storage_signature(tensor: torch.Tensor):
+    """Storage identity; zero-length buffers have no data_ptr to compare."""
+    if tensor.numel() == 0:
+        return ("empty", id(tensor))
+    return (str(tensor.device), tensor.data_ptr(), tuple(tensor.shape), str(tensor.dtype))
+
+
 def test_loads_checkpoint_preserves_config_tokenizer_and_tied_weights():
     model = DynamicGPT2Model(DynamicConfig(seed=0))
 
@@ -78,6 +85,50 @@ def test_loads_checkpoint_preserves_config_tokenizer_and_tied_weights():
     assert model.lm_head.embedding is model.wte
     assert "weight" in model.wte.state_keys()
     assert len(model.wrapped_modules) == 3 + 12 * 6
+
+
+def test_hf_config_is_exposed_separately_from_the_dynamic_config():
+    dynamic = DynamicConfig(seed=51)
+    torch.manual_seed(1234)
+    model = DynamicGPT2Model(
+        dynamic, checkpoint=None, gpt2_config=_gpt2_config(n_embd=32)
+    )
+
+    assert model.config is dynamic
+    assert model.config.seed == 51
+    assert model.hf_config is model.base.config
+    assert model.gpt2_config is model.base.config
+    assert model.hf_config.n_embd == 32
+    assert not hasattr(model.hf_config, "seed")
+
+
+def test_state_dict_and_named_parameters_deduplicate_storage():
+    model = _model(seed=53)
+
+    seen: dict = {}
+    for key, tensor in model.state_dict().items():
+        signature = _storage_signature(tensor)
+        assert signature not in seen, f"{key} duplicates {seen[signature]}"
+        seen[signature] = key
+    assert "base.transformer.wte.weight" in seen.values()
+    assert "wte.module.weight" not in seen.values()
+    assert "lm_head.module.weight" not in seen.values()
+
+    param_seen: set = set()
+    for name, param in model.named_parameters():
+        signature = _storage_signature(param)
+        assert signature not in param_seen, f"{name} duplicates a parameter storage"
+        param_seen.add(signature)
+
+
+def test_deduplicated_state_dict_round_trips_through_load_state_dict():
+    model = _model(seed=55)
+    saved = model.state_dict()
+
+    result = model.load_state_dict(saved)
+
+    assert not result.missing_keys
+    assert not result.unexpected_keys
 
 
 def test_every_base_parameter_is_wrapped_and_has_a_dynamic_state():
