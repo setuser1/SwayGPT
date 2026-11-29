@@ -45,3 +45,11 @@ Human direction (2026-11-29): build a visualizer showing how the dynamic archite
 - Deliver as a standalone canvas artifact (`.canvas.tsx`) once real evaluation data exists.
 
 Status: planned. No data or canvas yet because the dynamic model is untrained.
+
+## Training-data plan (human direction, 2026-11-29)
+
+- Train the dynamic architecture afterwards on data from Kaggle and other sources.
+- Human describes the result as "a fine-tuned retrained GPT-2".
+- Important correction to record: the current foundation checkpoint (`models/gpt2-uniform20/`) was randomly reinitialized by the approved Variant A override, so training from it is training from random weights, **not** fine-tuning the original pretrained GPT-2. Original GPT-2 remains available from Hugging Face if the human later wants true fine-tuning.
+- Requirements before training: dataset licensing/terms review, deduplication, contamination check against evaluation sets, fixed held-out split, GPT-2 tokenizer, seed/multi-seed logging, and the §10 ablation matrix at matched compute/memory.
+- Stage 0 (freeze base parameters, train new mechanisms only) is planned in the base spec; with a random base this may be insufficient — record results honestly and revisit if loss does not decrease.
