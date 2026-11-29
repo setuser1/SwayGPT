@@ -2,9 +2,11 @@
 
 **An experimental adaptive-weight transformer built on GPT-2.**
 
-SwayGPT (formally, an Adaptive-Weight Transformer / AWT) explores a simple question: can a language model keep its stored parameters fixed while its *effective* weights change on every token, driven by the input itself? Every neuron sways — its working weights are rebuilt from a frozen default, shifted by a token-local global bias, transformed by two randomly ordered operations, and retained as a private dynamic state for the next token. A separate, still-proposed pathway would add whole-prompt "sentiment" by shifting bias terms rather than weights.
+> **What about also adding shifts in thought like humans? Because weights are fixed or shifted values, they don't move unless in training.**
 
-This is a research artifact, not a claim of a better model. No superiority over ordinary GPT-2 or other local models has been demonstrated. The ablation matrix in `spec/SPEC-dynamic-gpt2.md` §10 is what would decide that.
+That was the original question behind SwayGPT. Ordinary model weights sit still at inference; only training moves them. SwayGPT (formally, an Adaptive-Weight Transformer / AWT) is an attempt to give a transformer a *shift* during computation instead: stored parameters stay fixed, while effective weights are rebuilt per token from a frozen default, moved by a token-local global bias, transformed by two randomly ordered operations, and retained as a private dynamic state for the next token. A separate, still-proposed pathway would add whole-prompt "sentiment" by shifting bias terms rather than weights.
+
+This is a research artifact, not a claim of human-like thought or a better model. No superiority over ordinary GPT-2 or other local models has been demonstrated. The ablation matrix in `spec/SPEC-dynamic-gpt2.md` §10 is what would decide whether these shifts buy anything.
 
 **Repository:** https://github.com/setuser1/SwayGPT
 
