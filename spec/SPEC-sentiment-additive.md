@@ -1,6 +1,6 @@
 # Spec Delta: Additive Sentiment Pathway — proposed V1
 
-Status: **proposed**. The human chose the *shape* (separate additive pathway) but has not yet defined what "sentiment" means operationally. Every definition below marked **our call (provisional)** is a builder proposal, not a human decision. Do not implement until the human confirms §9.
+Status: **approved for implementation** (2026-11-29). Human decisions: (1) separate additive pathway; (2) "sentiment" means **both** — a learned valence signal that shifts bias terms **and** an auxiliary sentiment-classification capability trained with labels. Every definition still marked **our call (provisional)** is a builder choice, not a human decision. Open questions in §9 that were not explicitly answered remain open.
 
 Base spec: `spec/SPEC-dynamic-gpt2.md`. Idea record: `spec/ideas.md`.
 
