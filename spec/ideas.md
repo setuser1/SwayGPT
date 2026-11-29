@@ -1,4 +1,11 @@
-# Proposed ideas (not approved, not implemented)
+# Proposed ideas (V1 implemented; V2 implemented in code, pending verification)
+
+Status (2026-11-29): the V1 ideas are implemented and unit-tested. The V2 ideas
+below have implementation code in the tree (landed by the parallel V2
+workstreams), but they are **pending verification** — no tests were written or
+run in this implementation phase, no model has been trained, and no superiority
+claim is made. Details the human did not choose are recorded as *our calls* in
+`spec/decisions.md`.
 
 ## Sentiment via prompt-wide global bias applied to biases
 
@@ -6,16 +13,17 @@ Human proposal (2026-11-28, verbatim intent): "allow such architecture to have s
 
 Human clarification (2026-11-28): the **old global-bias method stays exactly as specified** — it shifts the weight of every neuron per token. The new idea is **additional**, not a replacement.
 
-Open issues before this can become a spec delta:
-- The current spec requires the global bias to be recomputed **per token** and to modify **weights** (`w' = w + dG`). The proposed *additional* pathway applies a whole-tokenization bias to **bias terms** instead, so it is a separate mechanism that must coexist without altering §2.4, §2.6 or §2.7.
-- "Sentiment" is undefined as an architectural quantity: learned valence signal, sentiment-classification output, or a bias-term polarity.
-- No training signal or evaluation criterion has been specified.
-
 Human choice (2026-11-28): **Separate additive pathway** — a new module computes one bias over the full tokenization and applies it only to bias parameters behind a learned gate; the §2 weight dynamics are untouched.
 
-Still unresolved: the operational definition of "sentiment" (learned valence signal vs. sentiment-classification capability), its training signal, and its evaluation criterion. Do not write a spec delta until those are answered.
+Human choice (2026-11-29): "sentiment" means **both** (a) a learned valence signal that shifts bias terms and (b) an auxiliary sentiment-classification capability trained with labeled data. This is a **human decision**, recorded as approved in `spec/SPEC-sentiment-additive.md`; it resolves the previously open question about the operational definition and training signal. It does **not** approve any of the provisional shape/hyperparameter details, which remain our calls.
 
-Status: design shape chosen, no code or spec delta yet. Current plan execution (Tasks 0–5) is unaffected.
+Implementation status (V2-A/V2-B): the additive pathway (valence, gate, labeled
+head), its wiring into the model, the auxiliary cross-entropy term in the
+trainer, and local labeled-data loading are implemented in code but **pending
+verification**. Sentiment is disabled by default (`enable_sentiment=False`), so
+the base V1 behavior is unchanged. Evaluation criteria from the base §10 matrix
+and the sentiment delta §7 still need measured results; no claim is made that
+the pathway improves language capability or behaves human-like.
 
 ## External research context (reported by GPT-6, 2026-11-29, unverified here)
 
@@ -24,18 +32,31 @@ Status: design shape chosen, no code or spec delta yet. Current plan execution (
 - Those methods select/combine adjustments learned in advance; they do not create new abilities from nothing.
 - Relevance to this project: our mechanism differs (per-token stochastic weight-conditioned shifts, no task-example search), so these results cannot be assumed to transfer. They reinforce the requirement to measure, not claim, improvements in the §10 ablation matrix.
 
+Implementation status (V2-C): a Transformer²-style comparator that selects or
+combines pre-learned adjustment vectors from task examples is implemented in
+code (`evaluation/transformer_squared.py`), pending verification. It is a
+comparison point only: it does **not** replace SwayGPT's on-the-fly modulation,
+and no comparative results exist yet.
+
 ## Iteration strategy for testing adaptive-AI benefits (human direction, 2026-11-29)
 
-The human wants multiple adaptive methods compared, not a single configuration declared a win. Planned comparison axes (extensions of base spec §10; none implemented yet):
+The human wants multiple adaptive methods compared, not a single configuration
+declared a win. Planned comparison axes (extensions of base spec §10):
+
 1. Baselines and ablations: unmodified foundation model; collective-only; adaptive-neurons-only; both; random vs hybrid direction; retention on/off; reverse-bias on/off; fixed vs randomized operation order.
 2. Mechanism variants: offset distribution family (truncated normal vs bounded uniform/beta); lambda attenuation sweep; operation-pair policies; learned vs fixed direction gate; state-retention gate.
-3. Additive sentiment pathway on/off once its definition is settled (see `SPEC-sentiment-additive.md`).
+3. Additive sentiment pathway on/off (see `SPEC-sentiment-additive.md`).
 4. External-method comparator: a Transformer²-style select/combine pre-learned adjustments approach, to distinguish on-the-fly modulation from search-based adaptation.
 5. Evaluation discipline: matched parameter count AND matched inference compute/memory; multiple seeds; held-out LM loss/perplexity; reasoning benchmarks if any "intelligence" claim is made; report negative and unstable results alongside positive ones.
 
-No superiority claim is valid until this matrix produces evidence.
+Implementation status (V1 + V2): the ablation axes in (1), the distribution and
+lambda controls in (2), the sentiment on/off switch in (3), and the comparator
+in (4) are implemented in code, pending verification. Item (5) is a discipline
+for future evaluation, not a finished result: matched compute/memory, multi-seed
+runs and reasoning benchmarks have not been produced. No superiority claim is
+valid until this matrix produces evidence.
 
-## Comparison visualizer (planned, not built)
+## Comparison visualizer (planned → generator implemented, data pending)
 
 Human direction (2026-11-29): build a visualizer showing how the dynamic architecture compares with original GPT-2 and locally installed models (`huihui-qwen3.5-9b-abliterated`, `gemma4:e4b-mlx`, plus others). Requirements when built:
 - Compare at matched inference compute/memory as well as parameter count; label model sizes explicitly.
@@ -44,7 +65,14 @@ Human direction (2026-11-29): build a visualizer showing how the dynamic archite
 - Mark "not yet trained" states honestly; do not render placeholder or empty charts.
 - Deliver as a standalone canvas artifact (`.canvas.tsx`) once real evaluation data exists.
 
-Status: planned. No data or canvas yet because the dynamic model is untrained.
+Implementation status (V2-D, pending verification): `evaluation/visualize.py`
+generates a standalone `.canvas.tsx` with result data embedded inline (no
+fetch/network), with titles, axis labels including units, legends, and
+source/time-range captions. It fails with an actionable message when no result
+JSON exists in `evaluation/results/` and never emits an empty placeholder
+canvas. There is still **no trained dynamic model and no real comparison data**,
+so no final comparison canvas has been generated; the local models above remain
+targets for a future matched-compute evaluation.
 
 ## Training-data plan (human direction, 2026-11-29)
 
@@ -53,3 +81,11 @@ Status: planned. No data or canvas yet because the dynamic model is untrained.
 - Important correction to record: the current foundation checkpoint (`models/gpt2-uniform20/`) was randomly reinitialized by the approved Variant A override, so training from it is training from random weights, **not** fine-tuning the original pretrained GPT-2. Original GPT-2 remains available from Hugging Face if the human later wants true fine-tuning.
 - Requirements before training: dataset licensing/terms review, deduplication, contamination check against evaluation sets, fixed held-out split, GPT-2 tokenizer, seed/multi-seed logging, and the §10 ablation matrix at matched compute/memory.
 - Stage 0 (freeze base parameters, train new mechanisms only) is planned in the base spec; with a random base this may be insufficient — record results honestly and revisit if loss does not decrease.
+
+Implementation status (V2-B, pending verification): `src/dynamic_gpt2/data.py`
+loads local JSONL/CSV corpora with configured text/label fields, deterministic
+seeded train/validation splits, and batches carrying `sentiment_labels` for the
+auxiliary head. The trainer adds the weighted sentiment cross-entropy term and
+a Stage 1 selective-unfreeze helper, both off by default. No Kaggle dataset has
+been downloaded, licensed, deduplicated, or trained on in this phase; the
+requirements above still apply before any training run.

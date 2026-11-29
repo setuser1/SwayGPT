@@ -149,6 +149,54 @@ was requested or approved by the human; all are reversible.
   statistics are expanded explicitly and longer mismatches are tiled; the old
   silent `stat.mean()` broadcast was removed.
 
+## V2 provisional choices (2026-11-29, our calls)
+
+These were inferred by the implementing agent from the V2 plan
+(`docs/superpowers/plans/2026-11-29-swaygpt-v2.md`) and the config fields added
+in Task 0. **None was requested or approved by the human; all are reversible.**
+The only V2 sentiment decision the human made is that "sentiment" means *both*
+the learned valence signal that shifts bias terms and a labeled
+sentiment-classification head (`spec/SPEC-sentiment-additive.md`, 2026-11-29).
+
+- **Sentiment attenuation and gating (2026-11-29, our call):** the whole-tokenization
+  bias statistic uses attenuation `sentiment_lambda = 1.0` (no attenuation by
+  default), bias-statistic scale `sentiment_k = 1.0`, and bounded spread
+  `sentiment_sigma_min = 0.01`, `sentiment_sigma_max = 0.5`, `sentiment_eps = 0.05`.
+  Valence is `tanh(q(h))` with `q` zero-initialized, and the bias-shift gate
+  `alpha` starts at `sentiment_alpha_init = 0.0` so the pathway begins as an
+  identity. Non-default values are experimental deviations that must be logged;
+  this call does not approve any particular attenuation schedule.
+- **Auxiliary loss weight (2026-11-29, our call):** the labeled sentiment
+  cross-entropy enters the objective as `sentiment_aux_weight * CE`, with
+  `sentiment_aux_weight = 0.1` and `sentiment_num_labels = 2` by default, added
+  to the LM loss and base regularizers only when `enable_sentiment=True` and a
+  batch actually carries `sentiment_labels`. Unlabeled batches contribute no
+  auxiliary term; 0.1 is a starting value, not a tuned or human-chosen weight.
+- **Dataset formats and split (2026-11-29, our call):** `src/dynamic_gpt2/data.py`
+  reads local JSONL (default; `jsonlines`/`ndjson` aliases) or CSV (`tsv`
+  alias) with `text_field = "text"`, `label_field = "label"`, and a fixed
+  10% validation fraction derived from `DynamicConfig.seed`. String labels are
+  mapped to stable first-seen class indices; the tokenizer is injected by the
+  caller so loading makes no network calls. No Kaggle dataset or licensing
+  choice was approved by the human here.
+- **Comparator scope (2026-11-29, our call):** `evaluation/transformer_squared.py`
+  implements only a Transformer²-style selector/search over **pre-learned**
+  per-task adjustment vectors, using task examples to select or combine them.
+  It does not train new capabilities from scratch, does not modify SwayGPT's
+  per-token weight modulation, and is not a claim that the external method
+  works better here; it exists as a comparison point in the §10 matrix.
+- **Visualizer content (2026-11-29, our call):** `evaluation/visualize.py`
+  summarizes ablation/result JSON from `evaluation/results/` into a standalone
+  `.canvas.tsx` with all data embedded inline (no fetch, no network). It
+  reports available LM loss/perplexity, latency, memory, and reasoning metrics
+  with seeds/uncertainty when present, with titles, axis labels including units,
+  legends, and source/time-range captions. It fails with an actionable message
+  when there are no result files and never emits an empty placeholder chart;
+  marking "not yet trained" states honestly remains a content requirement.
+
+No tests were written or run for these V2 calls in the implementation phase;
+verification is a separate phase.
+
 ## Not our calls
 
 - Q4 is already resolved by the human clarification (above); we made no call.
