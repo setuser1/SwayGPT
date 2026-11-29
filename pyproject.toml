@@ -1,0 +1,20 @@
+[project]
+name = "dynamic-gpt2"
+version = "0.0.0"
+description = "Experimental dynamic-neuron architecture on GPT-2 (spec first, see spec/SPEC-dynamic-gpt2.md)"
+requires-python = ">=3.11"
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "pytest-cov>=5"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+addopts = "-q"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]
