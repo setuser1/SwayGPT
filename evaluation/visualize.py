@@ -17,10 +17,11 @@ Design notes:
 * Loss/perplexity use the final step's LM component (``components.lm``), not the
   total Stage 0 objective, so perplexity is ``exp(lm)`` in nats/token.  A
   ``summary.final_loss`` fallback is labelled explicitly if components are absent.
-* Latency and peak memory are **not** written by ``ablate.py`` today.  The
-  extractor recognises common per-condition field names (with unit conversion)
-  and renders those charts only when real values exist; missing metrics get an
-  honest "not recorded" callout, never zero-filled or placeholder bars.
+* ``ablate.py`` records latency and peak memory under each condition's
+  ``summary`` (``latency_ms``, ``peak_memory_mib``).  The extractor also accepts
+  common alternative field names with unit conversion, and renders those charts
+  only when real values exist; missing metrics get an honest "not recorded"
+  callout, never zero-filled or placeholder bars.
 * Files, conditions and series are sorted, floats are rounded, and labels are
   embedded with JSON string escaping, so identical inputs yield identical TSX.
 """
@@ -210,9 +211,9 @@ def load_results(
 ) -> list[ResultFile]:
     """Load and validate every matching result file, sorted by filename.
 
-    A matched file without a non-empty ``conditions`` array is an actionable
-    error rather than a silently dropped input: the canvas must describe all
-    files it claims as its source.
+    A matched file without a non-empty ``conditions`` array, or with an unnamed
+    condition, is an actionable error rather than a silently dropped input: the
+    canvas must describe all files it claims as its source.
     """
     directory = Path(results_dir)
     if not directory.is_dir():
@@ -231,12 +232,11 @@ def load_results(
                 f"Could not read result file {_display_path(path)}: {exc}. "
                 "Fix or remove the file, then re-run the visualizer."
             ) from exc
-        entries = (
-            [e for e in payload["conditions"] if isinstance(e, dict) and e.get("name")]
-            if isinstance(payload, dict) and isinstance(payload.get("conditions"), list)
-            else []
-        )
-        if not entries:
+        raw = payload.get("conditions") if isinstance(payload, dict) else None
+        if not isinstance(raw, list):
+            raw = []
+        entries = [e for e in raw if isinstance(e, dict) and e.get("name")]
+        if not entries or len(entries) != len(raw):
             invalid.append(_display_path(path))
             continue
         loaded.append(
@@ -251,8 +251,9 @@ def load_results(
     if not loaded:
         detail = ", ".join(invalid) or "none"
         raise VisualizeError(
-            f"Matched files in {directory!s} but none contain named ablation conditions "
-            f"({detail}). Point --results at the directory written by `{_RUN_CMD}` "
+            f"Matched files in {directory!s} but none have fully named ablation conditions "
+            f"({detail}). Every condition must be an object with a non-empty 'name'. "
+            f"Point --results at the directory written by `{_RUN_CMD}` "
             "(or narrow --pattern). Refusing to emit an empty canvas."
         )
 
@@ -616,7 +617,7 @@ def render_canvas(summary: Summary) -> str:
     active = [spec for spec in specs if spec[1].renderable]
 
     lines: list[str] = [
-        'import { BarChart, Callout, Card, CardBody, CardHeader, Code, Grid, H1, '
+        'import { BarChart, Callout, Card, CardBody, CardHeader, Code, Grid, H1, H2, H3, '
         'Row, Stack, Stat, Table, Text } from "cursor/canvas";',
         "",
         "// All values are embedded from evaluation/results at generation time.",

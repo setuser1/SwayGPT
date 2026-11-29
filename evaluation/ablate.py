@@ -5,7 +5,9 @@ field: collective layer, adaptive neurons, direction policy, retention,
 reverse-bias handling, or operation order.  Conditions are applied to freshly
 built models so patches never stack, and each condition is trained with the
 same seed, data and schedule.  A JSON record (seed + full config + per-step
-§8 counters + checksum proof) is written to ``evaluation/results/``.
+§8 counters + checksum proof) is written to ``evaluation/results/``.  Each
+condition also records mean per-step ``latency_ms`` and ``peak_memory_mib`` so
+the visualizer can chart resource cost alongside quality.
 
 Usage (installed package)::
 
@@ -21,6 +23,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
+import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Callable, Sequence
@@ -187,6 +191,29 @@ def _make_batch(vocab: int, batch: int, seq: int, seed: int) -> dict[str, torch.
     }
 
 
+def _peak_memory_mib() -> float:
+    """Peak memory in MiB for the current process/device.
+
+    CUDA reports the allocated-memory high-water mark for this device (reset
+    per condition by the caller).  On CPU, POSIX ``ru_maxrss`` is the process
+    lifetime high-water mark in KiB on Linux and bytes on macOS, converted to
+    MiB; it is cumulative across conditions and labelled as such.  Timing and
+    memory reads never touch the torch RNG stream used by training.
+    """
+    if torch.cuda.is_available():  # pragma: no cover - CPU test environment
+        return float(torch.cuda.max_memory_allocated()) / (1024.0 * 1024.0)
+    try:
+        import resource
+    except ImportError as exc:  # pragma: no cover - non-POSIX
+        raise RuntimeError(
+            "Peak-memory recording needs CUDA or the POSIX 'resource' module; "
+            "pass record_resources=False to skip resource fields."
+        ) from exc
+    high_water = float(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
+    divisor = 1024.0 * 1024.0 if sys.platform == "darwin" else 1024.0
+    return high_water / divisor
+
+
 def run_ablation_matrix(
     model_factory: Callable[[], DynamicGPT2Model],
     config: DynamicConfig,
@@ -198,12 +225,20 @@ def run_ablation_matrix(
     conditions: Sequence[AblationCondition] | None = None,
     results_dir: str | Path = DEFAULT_RESULTS,
     trainer_kwargs: dict[str, Any] | None = None,
+    record_resources: bool = True,
 ) -> tuple[dict[str, Any], Path]:
     """Train every condition at matched compute and write a JSON record.
 
     Returns ``(summary, path)``.  The summary is also the JSON payload; it
     includes the run seed, the full ``config.to_dict()``, trainer settings and
     per-condition step logs (loss components, §8 counters, checksum proof).
+
+    When ``record_resources`` is true (the default), each condition's
+    ``summary`` additionally carries ``latency_ms`` (mean wall-clock time per
+    step) and ``peak_memory_mib`` (CUDA peak allocation, or the process RSS
+    high-water mark on CPU).  Measurement reads clocks and resource counters
+    only, so every pre-existing field remains deterministic; passing ``False``
+    reproduces the original schema exactly.
     """
     rows = tuple(build_conditions() if conditions is None else conditions)
     options = dict(trainer_kwargs or {})
@@ -217,10 +252,20 @@ def run_ablation_matrix(
         checksum_before = model.parameter_checksum()
         apply_ablation(model, row)
         trainer = Stage0Trainer(model, config, **options)
+        if record_resources and torch.cuda.is_available():  # pragma: no cover - CPU host
+            torch.cuda.reset_peak_memory_stats()
+        started = time.perf_counter()
         step_logs = []
         for index in range(int(steps)):
             result = trainer.step(_make_batch(vocab, batch, seq, config.seed + index))
             step_logs.append(result.to_dict())
+        elapsed_ms = (time.perf_counter() - started) * 1000.0
+        resources: dict[str, Any] = {}
+        if record_resources:
+            resources = {
+                "latency_ms": round(elapsed_ms / max(int(steps), 1), 6),
+                "peak_memory_mib": round(_peak_memory_mib(), 6),
+            }
         checksum_after = model.parameter_checksum()
         entries.append(
             {
@@ -238,6 +283,7 @@ def run_ablation_matrix(
                         key: list(value) if isinstance(value, list) else value
                         for key, value in trainer.counters.items()
                     },
+                    **resources,
                 },
             }
         )
