@@ -16,3 +16,10 @@ Human choice (2026-11-28): **Separate additive pathway** — a new module comput
 Still unresolved: the operational definition of "sentiment" (learned valence signal vs. sentiment-classification capability), its training signal, and its evaluation criterion. Do not write a spec delta until those are answered.
 
 Status: design shape chosen, no code or spec delta yet. Current plan execution (Tasks 0–5) is unaffected.
+
+## External research context (reported by GPT-6, 2026-11-29, unverified here)
+
+- Transformer² adaptive weight adjustments gave modest, task-dependent gains (example: Llama 3 8B MATH 24.54 → 25.47 in a few-shot setup); other adaptation settings scored below baseline.
+- Strongest results used task-specific examples and a search process; simpler approaches added an inference pass without reliable gains.
+- Those methods select/combine adjustments learned in advance; they do not create new abilities from nothing.
+- Relevance to this project: our mechanism differs (per-token stochastic weight-conditioned shifts, no task-example search), so these results cannot be assumed to transfer. They reinforce the requirement to measure, not claim, improvements in the §10 ablation matrix.
