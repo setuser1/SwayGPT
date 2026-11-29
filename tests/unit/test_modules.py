@@ -11,6 +11,8 @@ batch rows evolve independently.
 import torch
 from torch import nn
 
+import pytest
+
 from dynamic_gpt2.config import DynamicConfig
 from dynamic_gpt2.modules import DynamicParameterModule
 from dynamic_gpt2.weight_range import parameter_checksum
@@ -177,3 +179,117 @@ def test_module_without_parameters_is_rejected():
         pass
     else:
         raise AssertionError("a module without parameters must be rejected")
+
+
+class _ScalarParamModule(nn.Module):
+    """A module whose only parameters are 0-dim (scalar) tensors."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.scale = nn.Parameter(torch.tensor(2.0))
+        self.offset = nn.Parameter(torch.tensor(-1.0))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return x * self.scale + self.offset
+
+
+def test_zero_dim_parameter_keeps_batch_dimension_through_functional_call():
+    module = _ScalarParamModule()
+    wrapped = DynamicParameterModule(module, DynamicConfig(seed=31))
+    before = wrapped.frozen_checksum()
+    x = torch.randn(2, 3)
+
+    out = wrapped(x)
+    out.sum().backward()
+
+    assert out.shape == (2, 3)
+    assert bool(torch.isfinite(out).all())
+    for name in ("scale", "offset"):
+        assert tuple(wrapped.state_for(name).S.shape) == (2, 1)
+    assert wrapped.frozen_checksum() == before
+    assert all(p.grad is None for p in module.parameters())
+
+
+def test_batch_size_change_raises_instead_of_silently_resetting_state():
+    wrapped = DynamicParameterModule(_linear(), DynamicConfig())
+    wrapped(torch.randn(2, 3))
+    before = wrapped.state_for("weight").S.detach().clone()
+
+    with pytest.raises(ValueError, match="batch"):
+        wrapped(torch.randn(1, 3))
+
+    assert torch.equal(wrapped.state_for("weight").S, before)
+
+    wrapped.reset(batch=1)
+    assert wrapped.state_batch() == 1
+    assert wrapped(torch.randn(1, 3)).shape == (1, 2)
+
+
+class _MaskAwareModule(nn.Module):
+    """A wrapped module whose own forward accepts a ``mask`` keyword."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.weight = nn.Parameter(torch.randn(3))
+
+    def forward(
+        self, x: torch.Tensor, mask: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        result = x * self.weight
+        return result if mask is None else result * mask
+
+
+def test_module_forward_mask_keyword_is_not_consumed_by_wrapper():
+    module = _MaskAwareModule()
+    wrapped = DynamicParameterModule(module, DynamicConfig(seed=41))
+    x = torch.ones(2, 3)
+    module_mask = torch.tensor([[1.0, 0.0, 1.0], [1.0, 1.0, 0.0]])
+
+    out = wrapped(x, row_mask=torch.tensor([1.0, 1.0]), mask=module_mask)
+
+    assert out.shape == (2, 3)
+    assert torch.allclose(out[0, 1], torch.zeros(()))
+    assert torch.allclose(out[1, 2], torch.zeros(()))
+    assert out[1, 1].abs() > 0
+
+
+def test_sequence_attention_mask_suppresses_bias_for_padded_rows():
+    wrapped = DynamicParameterModule(nn.Linear(4, 2), DynamicConfig(seed=43))
+    x = torch.randn(2, 4)
+    attention = torch.tensor([[1.0] * 5, [0.0] * 5])  # [batch, seq]
+
+    wrapped(x, attention_mask=attention)
+
+    b = wrapped.state_for("weight").B_prev
+    assert torch.equal(b[1], torch.zeros_like(b[1]))
+    assert not torch.equal(b[0], torch.zeros_like(b[0]))
+
+
+def test_explicit_features_are_used_for_collective_bias():
+    torch.manual_seed(47)
+    base = nn.Linear(4, 2)
+
+    def build() -> DynamicParameterModule:
+        module = nn.Linear(4, 2)
+        module.load_state_dict(base.state_dict())
+        wrapped = DynamicParameterModule(module, DynamicConfig(seed=47))
+        with torch.no_grad():
+            wrapped.collective.direction_selector.q.fill_(0.7)
+        return wrapped
+
+    x = torch.randn(2, 4)
+    explicit = torch.randn(2, 4) * 3
+    using_explicit, using_input, default = build(), build(), build()
+
+    using_explicit(x, features=explicit)
+    using_input(explicit)
+    default(x)
+
+    assert torch.allclose(
+        using_explicit.state_for("weight").B_prev,
+        using_input.state_for("weight").B_prev,
+    )
+    assert not torch.allclose(
+        using_explicit.state_for("weight").B_prev,
+        default.state_for("weight").B_prev,
+    )

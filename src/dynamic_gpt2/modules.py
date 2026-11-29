@@ -21,6 +21,7 @@ the dynamic mechanisms.
 
 from __future__ import annotations
 
+import inspect
 import re
 from typing import Any
 
@@ -149,6 +150,23 @@ class DynamicParameterModule(nn.Module):
         """Checksum of the wrapped module's frozen parameters."""
         return parameter_checksum(self.module)
 
+    def reset(self, batch: int = 1) -> None:
+        """Clear dynamic state so a different batch size can be used."""
+        batch = int(batch)
+        if batch <= 0:
+            raise ValueError(f"batch must be > 0, got {batch}")
+        for name in self._group_names:
+            self.state_managers[self._safe[name]].reset(
+                self._default[name], batch=batch
+            )
+
+    def state_batch(self) -> int:
+        """Return the batch size currently held by the dynamic states."""
+        sizes = {int(m.S.shape[0]) for m in self.state_managers.values()}
+        if len(sizes) != 1:
+            raise RuntimeError("dynamic states hold inconsistent batch sizes")
+        return sizes.pop()
+
     # ------------------------------------------------------------------
     # Construction helpers
     # ------------------------------------------------------------------
@@ -163,7 +181,7 @@ class DynamicParameterModule(nn.Module):
         """
         w = default.detach().to(dtype=torch.float32)
         if w.ndim == 0:
-            return w.reshape(1)
+            return w.reshape(1).expand(int(width))
         stat = torch.sqrt(w.pow(2).mean(dim=tuple(range(w.ndim - 1))))
         if stat.numel() == width:
             return stat.contiguous()
@@ -186,7 +204,15 @@ class DynamicParameterModule(nn.Module):
         args: tuple[Any, ...], kwargs: dict[str, Any]
     ) -> torch.Tensor:
         """Pick the module's input signal: first float tensor, else any tensor."""
-        reserved = {"mask", "attention_mask", "labels", "target", "targets"}
+        reserved = {
+            "row_mask",
+            "mask",
+            "attention_mask",
+            "features",
+            "labels",
+            "target",
+            "targets",
+        }
         candidates = [value for value in args if isinstance(value, torch.Tensor)]
         candidates += [
             value
@@ -246,26 +272,56 @@ class DynamicParameterModule(nn.Module):
         return m.reshape(batch, -1).max(dim=-1).values
 
     @staticmethod
-    def _collective_mask(mask: Any, kwargs: dict[str, Any], batch: int) -> Any:
-        """Return a mask the CollectiveInputLayer can consume, if compatible."""
-        if mask is not None:
-            return mask
-        candidate = kwargs.get("attention_mask")
-        if isinstance(candidate, torch.Tensor) and (
-            candidate.numel() == batch
-            or (
-                candidate.ndim >= 2
-                and candidate.shape[0] == batch
-                and candidate.shape[1] == 1
-            )
-        ):
-            return candidate
-        return None
+    def _collective_mask(
+        explicit: Any,
+        kwargs: dict[str, Any],
+        batch: int,
+        width: int,
+        rows: torch.Tensor,
+    ) -> Any:
+        """Return a mask shape the CollectiveInputLayer accepts.
+
+        A ``[batch, seq]`` attention mask is reduced to per-row validity so a
+        padded row contributes no offsets (and hence no ``B``). A genuinely
+        per-neuron ``[batch, width]`` mask is passed through untouched.
+        """
+        source = explicit if explicit is not None else kwargs.get("attention_mask")
+        if source is None:
+            return None
+        m = torch.as_tensor(source, dtype=torch.float32)
+        if m.numel() == batch:
+            return m.reshape(batch)
+        if m.ndim >= 2 and m.shape[0] == batch and m.shape[1] == width:
+            return m  # element-wise per-neuron mask
+        if m.ndim >= 2 and m.shape[0] == batch:
+            return m.reshape(batch, -1)[:, -1]  # last-token validity
+        return rows  # fall back to the already-reduced row mask
 
     # ------------------------------------------------------------------
     # Forward
     # ------------------------------------------------------------------
-    def forward(self, *args: Any, mask: Any = None, **kwargs: Any) -> Any:
+    def forward(
+        self,
+        *args: Any,
+        row_mask: Any = None,
+        features: torch.Tensor | None = None,
+        **kwargs: Any,
+    ) -> Any:
+        # ``mask=`` is a deprecated alias for ``row_mask=``. If the wrapped
+        # module's own forward accepts ``mask``, forward it there too instead
+        # of swallowing it (the Task-8 round-1 review finding).
+        module_params = inspect.signature(self.module.forward).parameters
+        legacy_mask = kwargs.pop("mask", None)
+        if row_mask is None:
+            row_mask = legacy_mask
+        if legacy_mask is not None and "mask" in module_params:
+            kwargs["mask"] = legacy_mask
+        # The wrapper can use attention_mask for state/collective masking even
+        # when the module's own forward does not accept it (e.g. nn.Linear).
+        mask_kwargs = dict(kwargs)
+        if "attention_mask" in kwargs and "attention_mask" not in module_params:
+            kwargs.pop("attention_mask")
+
         chosen = self._find_input_tensor(args, kwargs)
 
         # Locate the chosen tensor so a 1-D input can be given a batch dim.
@@ -284,23 +340,35 @@ class DynamicParameterModule(nn.Module):
         x = with_batch if single_input else chosen
         batch = int(x.shape[0])
         # For a sequence input the last token supplies the current-token
-        # signals; a plain [batch, D] tensor is already in that form.
-        features = x[:, -1].reshape(batch, -1) if x.ndim > 2 else x
-        width = int(features.shape[-1])
-        self._ensure_collective(width, features.device)
+        # signals; a plain [batch, D] tensor is already in that form. Callers
+        # (Task 9's embedding wrapper) may pass explicit activation features.
+        signal = x if features is None else features
+        if signal.ndim > 2:
+            signal = signal[:, -1].reshape(int(signal.shape[0]), -1)
+        width = int(signal.shape[-1])
+        self._ensure_collective(width, signal.device)
 
-        row_mask = self._row_mask(mask, kwargs, batch, features.device)
-        collective_mask = self._collective_mask(mask, kwargs, batch)
-        _, _, B, _ = self.collective(features, collective_mask)
-        B = B.to(dtype=torch.float32, device=features.device)
+        rows = self._row_mask(row_mask, mask_kwargs, batch, signal.device)
+        collective_mask = self._collective_mask(
+            row_mask, mask_kwargs, batch, width, rows
+        )
+        _, _, B, _ = self.collective(signal, collective_mask)
+        B = B.to(dtype=torch.float32, device=signal.device)
 
         effective: dict[str, torch.Tensor] = {}
         for name in self._group_names:
             key = self._safe[name]
             default = self._default[name].to(dtype=torch.float32, device=B.device)
             manager = self.state_managers[key]
-            if manager.S.shape[0] != batch:
+            state_batch = int(manager.S.shape[0])
+            if state_batch == 0:
                 manager.reset(default, batch=batch)
+            elif state_batch != batch:
+                raise ValueError(
+                    f"parameter {name!r} holds dynamic state for {state_batch} "
+                    f"batch rows but forward received batch={batch}; call "
+                    "reset() before changing batch size"
+                )
             pair = self.pair_selectors[key]()
             order = self.order_selectors[key](batch)
             transformer = self.transformers[key]
@@ -313,19 +381,29 @@ class DynamicParameterModule(nn.Module):
                 pair,
                 order,
                 transformer.operation_c,
-                mask=row_mask,
+                mask=rows,
             )
-            valid = (row_mask > 0).reshape((batch,) + (1,) * len(manager.shape))
+            valid = (rows > 0).reshape((batch,) + (1,) * len(manager.shape))
             # Masked rows have no gradient path into the dynamic mechanisms.
             usable = torch.where(valid, z, manager.S.detach())
             manager.step()
-            if self._original_shape[name] != self._work_shape[name]:
-                usable = usable.reshape(self._original_shape[name])
+            # A 0-dim parameter keeps its [batch, 1] working shape through
+            # vmap; it is reduced to a scalar per row inside call_one.
             effective[name] = usable
         # Tied names deliberately receive the *same* tensor object.
         params = {name: effective[self._canonical[name]] for name in self._canonical}
+        scalar_names = {
+            name
+            for name in params
+            if not self._original_shape[self._canonical[name]]
+        }
 
         def call_one(p: dict[str, torch.Tensor], a: tuple[Any, ...], k: dict[str, Any]) -> Any:
+            if scalar_names:
+                p = {
+                    name: value.reshape(()) if name in scalar_names else value
+                    for name, value in p.items()
+                }
             # Tied names are supplied explicitly with the same tensor object,
             # so functional_call must not try to re-tie them itself.
             return functional_call(self.module, p, a, k, tie_weights=False)
