@@ -59,6 +59,39 @@ No tests have been run for these V2 additions in this phase; see `spec/ideas.md`
 - One-time **checkpoint bootstrap**: `models/gpt2-uniform20/` is generated, not source-controlled. Run the builder once with network access to Hugging Face (`gpt2`) before using the full-checkpoint model or smoke test. It records original/transformed checksums and measured loss in `models/gpt2-uniform20/override-metadata.json`.
 - MPS is optional; the smoke CLI defaults to CPU.
 
+## Training data
+
+Research and license details are in `spec/research/llm-training-datasets.md`.
+The recommended training corpus is `databricks/databricks-dolly-15k` (CC BY-SA 3.0, 15,011 rows). The recommended evaluation benchmark is `MathArena/arxivmath-0826` (ArXivMath August 2026, evaluation only).
+
+Download and convert the training corpus to the loader's `text`/`label` schema:
+
+```bash
+hf download databricks/databricks-dolly-15k databricks-dolly-15k.jsonl \
+  --repo-type dataset --local-dir data/training/databricks-dolly-15k
+python3 - <<'PY'
+import json
+from pathlib import Path
+src = Path("data/training/databricks-dolly-15k/databricks-dolly-15k.jsonl")
+dst = Path("data/training/databricks-dolly-15k/dolly-text-label.jsonl")
+with src.open(encoding="utf-8") as fin, dst.open("w", encoding="utf-8") as fout:
+    for line in fin:
+        row = json.loads(line)
+        text = "### Instruction:\n" + row["instruction"]
+        if row.get("context"):
+            text += "\n\n### Context:\n" + row["context"]
+        text += "\n\n### Response:\n" + row["response"]
+        fout.write(json.dumps({"text": text, "label": row["category"]}) + "\n")
+PY
+```
+
+Then set `dataset_path: data/training/databricks-dolly-15k/dolly-text-label.jsonl` in your config. Data files are git-ignored; re-run the commands on a fresh clone. The benchmark can be fetched with:
+
+```bash
+hf download MathArena/arxivmath-0826 data/train-00000-of-00001.parquet \
+  --repo-type dataset --local-dir data/benchmarks/arxivmath-0826
+```
+
 ## Quickstart
 
 ```bash

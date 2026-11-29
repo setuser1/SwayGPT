@@ -1,0 +1,14 @@
+# Training config for the downloaded Dolly 15k corpus.
+# Inherits all defaults from DynamicConfig; only overrides dataset fields.
+
+# databricks/databricks-dolly-15k converted to text/label JSONL.
+dataset_path: data/training/databricks-dolly-15k/dolly-text-label.jsonl
+dataset_format: jsonl
+text_field: text
+label_field: label
+
+# Sentiment classification needs labeled sentiment data; Dolly's category
+# field is a task category, not sentiment, so leave the pathway off here.
+enable_sentiment: false
+
+seed: 0
