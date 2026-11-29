@@ -96,6 +96,7 @@ From an uninstalled checkout, the same entry points run as modules. The `PYTHONP
 ```bash
 PYTHONPATH=src python3 -m evaluation.ablate --tiny --steps 2 --seed 0
 PYTHONPATH=src python3 -m evaluation.smoke_full_generation --max-steps 128
+dynamic-gpt2-visualize --help                 # after pip install -e .
 PYTHONPATH=src python3 -m evaluation.visualize --help
 PYTHONPATH=src python3 scripts/build_uniform_gpt2.py
 ```
