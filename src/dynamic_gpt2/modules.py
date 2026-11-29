@@ -70,7 +70,10 @@ class DynamicParameterModule(nn.Module):
         # Group tied parameters (same storage) into one dynamic state.
         self._canonical: dict[str, str] = {}
         self._group_names: list[str] = []
-        self._default: dict[str, torch.Tensor] = {}
+        # Frozen W_def copies are non-persistent buffers so that .to(device)
+        # / .to(dtype) moves them along with the rest of the wrapper. The
+        # public _default mapping reads these buffers, never stale copies.
+        self._default_keys: dict[str, str] = {}
         self._original_shape: dict[str, tuple[int, ...]] = {}
         self._work_shape: dict[str, tuple[int, ...]] = {}
         seen: dict[int, str] = {}
@@ -81,8 +84,14 @@ class DynamicParameterModule(nn.Module):
             else:
                 canonical = name
                 seen[storage] = name
+                buffer_name = f"_default_{len(self._group_names)}"
+                self.register_buffer(
+                    buffer_name,
+                    param.detach().float().clone(),
+                    persistent=False,
+                )
+                self._default_keys[name] = buffer_name
                 self._group_names.append(name)
-                self._default[name] = param.detach().float().clone()
                 original = tuple(param.shape)
                 self._original_shape[name] = original
                 # A 0-dim parameter still owns one dynamic neuron; reshape at
@@ -136,6 +145,14 @@ class DynamicParameterModule(nn.Module):
     # ------------------------------------------------------------------
     # Public inspection helpers
     # ------------------------------------------------------------------
+    @property
+    def _default(self) -> dict[str, torch.Tensor]:
+        """Frozen W_def copies, following the wrapper's device/dtype moves."""
+        return {
+            name: getattr(self, buffer_name)
+            for name, buffer_name in self._default_keys.items()
+        }
+
     def state_keys(self) -> list[str]:
         """Return the canonical parameter names that own a state (tied once)."""
         return list(self._group_names)

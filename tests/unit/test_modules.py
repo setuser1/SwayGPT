@@ -265,6 +265,38 @@ def test_sequence_attention_mask_suppresses_bias_for_padded_rows():
     assert not torch.equal(b[0], torch.zeros_like(b[0]))
 
 
+@pytest.mark.skipif(
+    not (torch.cuda.is_available() or torch.backends.mps.is_available()),
+    reason="requires a non-CPU device",
+)
+def test_reset_after_device_move_uses_moved_defaults():
+    device = "mps" if torch.backends.mps.is_available() else "cuda"
+    wrapped = DynamicParameterModule(_linear(), DynamicConfig(seed=13)).to(device)
+
+    wrapped.reset(batch=2)
+
+    manager = wrapped.state_for("weight")
+    assert manager.S.device.type == device.split(":")[0]
+    assert manager.B_prev.device.type == device.split(":")[0]
+    out = wrapped(torch.randn(2, 3, device=device))
+    assert out.shape == (2, 2)
+    assert out.device.type == device.split(":")[0]
+    assert bool(torch.isfinite(out).all())
+
+
+def test_reset_after_dtype_conversion_uses_moved_defaults():
+    wrapped = DynamicParameterModule(_linear(), DynamicConfig(seed=17))
+    wrapped.to(torch.float64)
+
+    defaults = wrapped._default
+    assert defaults["weight"].dtype == torch.float64
+    wrapped.reset(batch=2)
+
+    manager = wrapped.state_for("weight")
+    assert manager.S.dtype == torch.float32  # dynamic state stays fp32
+    assert torch.equal(manager.S[0], defaults["weight"].float())
+
+
 def test_explicit_features_are_used_for_collective_bias():
     torch.manual_seed(47)
     base = nn.Linear(4, 2)
