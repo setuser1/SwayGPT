@@ -77,6 +77,42 @@ reinitialized `Uniform(-20, 20)` checkpoint, so a KD signal from the original
 model is not a sensible default gate; LM loss is primary. Turning KD on remains
 available as an experimental condition and must be reported explicitly.
 
+## Task 10 — training harness and ablation matrix (our calls, provisional)
+
+None of the following were human decisions. They are implementation calls made
+to execute Task 10 and are reversible.
+
+- **Loss bookkeeping:** `Stage0Trainer.step(batch)` performs forward, backward
+  and one AdamW optimizer step together, and returns the loss components and
+  §8 counters. `step` detaches every §2.7 state buffer at both its start and
+  end so the per-token graphs cannot chain across batches (no BPTT retention).
+- **Objective terms:** `stability = mean(z^2)` over the post-step effective
+  weights and `drift = mean((S - W_def)^2)` over the retained shift. The spec
+  names a stability and a drift penalty but does not define them; using the
+  retained shift for drift is **our call**. The entropy term follows the brief
+  literally as `beta * H(p)` (added, not subtracted); no claim is made that
+  this maximizes entropy.
+- **Trainer-only defaults (not added to `DynamicConfig`):** `lr = 1e-3`,
+  `kappa = 1e-4`, `eta = 1e-4`, `max_grad_norm = 1.0`, `tau_kd = 1.0`. The spec
+  leaves exact hyperparameters to the builder; keeping them on the trainer
+  avoids changing the config/YAML contract pinned in Task 0.
+- **KD gate:** off by default as already recorded. When `enable_kd=True` the
+  teacher is the original `gpt2` checkpoint fetched from Hugging Face on first
+  use, or an injected `teacher=` for offline runs. Fetching never happens while
+  the flag is false.
+- **NaN handling (§8 safeguard):** non-finite state entries are replaced with
+  `W_def` and the optimizer update is skipped for that step; the event is
+  counted in both the step metrics and the trainer counters.
+- **Ablation axes:** "random direction" is spec §7 Stage A (`q = 0`, `p = 0.5`,
+  exact fair coin) and "hybrid" is Stage B (learned `q` with an entropy floor).
+  Collective-only disables the adaptive path via an identity two-operation
+  transform and a zero drift clamp; adaptive-only zeroes the collective bias;
+  retention-off sets the drift clamp to zero; reverse-bias-off passes a zero
+  `B_prev` into §2.7; fixed order always uses `(0, 1)`. The baseline row
+  "both" also stands for the spec's hybrid-direction / retention-on /
+  reverse-bias-on / random-order settings, so the matrix has one row per
+  changed axis rather than duplicate rows.
+
 ## Not our calls
 
 - Q4 is already resolved by the human clarification (above); we made no call.
