@@ -1,4 +1,12 @@
-"""GPT-2 integration for the dynamic-neuron mechanisms (Task 9).
+"""GPT-2 integration for the dynamic-neuron mechanisms (Task 9, plus V2-A).
+
+When ``DynamicConfig.enable_sentiment`` is true, a :class:`SentimentPathway`
+adds the optional whole-tokenization bias pathway of
+``spec/SPEC-sentiment-additive.md``. One offset scalar ``S`` and one learned
+valence ``v`` are sampled/pooled once per sequence, then shifted onto affine
+bias tensors used by the wrappers' existing ``functional_call`` path. Frozen
+checkpoint parameters are never written, the V1 weight dynamics and KV cache
+are untouched, and with the flag false this module behaves exactly as before.
 
 A :class:`DynamicGPT2Model` loads a frozen ``GPT2LMHeadModel`` checkpoint and
 drives every applicable GPT-2 submodule through
@@ -19,19 +27,23 @@ collective bias. All original parameters are frozen and never written.
 
 from __future__ import annotations
 
+import inspect
 from collections import OrderedDict
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import torch
 from torch import nn
+from torch.func import functional_call
 from torch.nn import functional as F
 from transformers import AutoTokenizer, GPT2LMHeadModel
 from transformers.activations import ACT2FN
 
 from .config import DynamicConfig
 from .modules import DynamicParameterModule
+from .sentiment import SentimentPathway
 from .state import DynamicNeuronStateManager
 from .weight_range import parameter_checksum
 
@@ -64,15 +76,21 @@ class DynamicLMOutput:
     logits: torch.Tensor | None = None
     past_key_values: tuple | None = None
     cache: tuple | None = None
+    sentiment_logits: torch.Tensor | None = None
 
 
 class _DynamicAttention(nn.Module):
     """QKV and output projections of one attention block, both dynamic."""
 
-    def __init__(self, attn: nn.Module, config: DynamicConfig) -> None:
+    def __init__(
+        self,
+        attn: nn.Module,
+        config: DynamicConfig,
+        wrapper_class: type[DynamicParameterModule] = DynamicParameterModule,
+    ) -> None:
         super().__init__()
-        self.c_attn = DynamicParameterModule(attn.c_attn, config)
-        self.c_proj = DynamicParameterModule(attn.c_proj, config)
+        self.c_attn = wrapper_class(attn.c_attn, config)
+        self.c_proj = wrapper_class(attn.c_proj, config)
         self.split_size = int(attn.split_size)
         self.num_heads = int(getattr(attn, "num_heads", getattr(attn, "n_head", 0)))
         self.head_dim = int(attn.head_dim)
@@ -93,21 +111,31 @@ class _DynamicAttention(nn.Module):
 class _DynamicMLP(nn.Module):
     """Feed-forward up/down projections of one block, both dynamic."""
 
-    def __init__(self, mlp: nn.Module, config: DynamicConfig) -> None:
+    def __init__(
+        self,
+        mlp: nn.Module,
+        config: DynamicConfig,
+        wrapper_class: type[DynamicParameterModule] = DynamicParameterModule,
+    ) -> None:
         super().__init__()
-        self.c_fc = DynamicParameterModule(mlp.c_fc, config)
-        self.c_proj = DynamicParameterModule(mlp.c_proj, config)
+        self.c_fc = wrapper_class(mlp.c_fc, config)
+        self.c_proj = wrapper_class(mlp.c_proj, config)
 
 
 class _DynamicBlock(nn.Module):
     """One GPT-2 block whose affine/projection modules are all dynamic."""
 
-    def __init__(self, block: nn.Module, config: DynamicConfig) -> None:
+    def __init__(
+        self,
+        block: nn.Module,
+        config: DynamicConfig,
+        wrapper_class: type[DynamicParameterModule] = DynamicParameterModule,
+    ) -> None:
         super().__init__()
-        self.ln_1 = DynamicParameterModule(block.ln_1, config)
-        self.ln_2 = DynamicParameterModule(block.ln_2, config)
-        self.attn = _DynamicAttention(block.attn, config)
-        self.mlp = _DynamicMLP(block.mlp, config)
+        self.ln_1 = wrapper_class(block.ln_1, config)
+        self.ln_2 = wrapper_class(block.ln_2, config)
+        self.attn = _DynamicAttention(block.attn, config, wrapper_class)
+        self.mlp = _DynamicMLP(block.mlp, config, wrapper_class)
 
 
 class _TiedLMHead(nn.Module):
@@ -131,6 +159,147 @@ class _TiedLMHead(nn.Module):
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         effective = self.embedding.state_for("weight").S
         return torch.einsum("btd,bvd->btv", hidden_states, effective)
+
+
+class _SentimentParameterModule(DynamicParameterModule):
+    """Wrapper variant that can shift affine biases at ``functional_call`` time.
+
+    The V2-A pathway needs the *effective* bias (the one derived from V1
+    dynamic state) to be changed for one whole sequence without writing the
+    frozen ``W_def``. This class reuses every helper of
+    :class:`DynamicParameterModule` and mirrors its forward, with one extra
+    step: a per-row scalar shift supplied by :class:`SentimentPathway` is added
+    to each bias parameter in the dict handed to ``functional_call``. With no
+    shift set, the arithmetic is the original wrapper's arithmetic.
+    """
+
+    _sentiment_delta: torch.Tensor | None = None
+
+    def forward(
+        self,
+        *args: Any,
+        row_mask: Any = None,
+        features: torch.Tensor | None = None,
+        **kwargs: Any,
+    ) -> Any:
+        module_params = inspect.signature(self.module.forward).parameters
+        legacy_mask = kwargs.pop("mask", None)
+        if row_mask is None:
+            row_mask = legacy_mask
+        if legacy_mask is not None and "mask" in module_params:
+            kwargs["mask"] = legacy_mask
+        mask_kwargs = dict(kwargs)
+        if "attention_mask" in kwargs and "attention_mask" not in module_params:
+            kwargs.pop("attention_mask")
+
+        chosen = self._find_input_tensor(args, kwargs)
+        single_input = chosen.ndim == 1
+        args = list(args)
+        position = next((i for i, value in enumerate(args) if value is chosen), None)
+        if position is None:
+            position = next(key for key, value in kwargs.items() if value is chosen)
+        if single_input:
+            with_batch = chosen.unsqueeze(0)
+            if isinstance(position, int):
+                args[position] = with_batch
+            else:
+                kwargs[position] = with_batch
+
+        x = with_batch if single_input else chosen
+        batch = int(x.shape[0])
+        signal = x if features is None else features
+        if signal.ndim > 2:
+            signal = signal[:, -1].reshape(int(signal.shape[0]), -1)
+        width = int(signal.shape[-1])
+        self._ensure_collective(width, signal.device)
+
+        rows = self._row_mask(row_mask, mask_kwargs, batch, signal.device)
+        collective_mask = self._collective_mask(
+            row_mask, mask_kwargs, batch, width, rows
+        )
+        _, _, B, _ = self.collective(signal, collective_mask)
+        B = B.to(dtype=torch.float32, device=signal.device)
+
+        effective: dict[str, torch.Tensor] = {}
+        for name in self._group_names:
+            key = self._safe[name]
+            default = self._default[name].to(dtype=torch.float32, device=B.device)
+            manager = self.state_managers[key]
+            state_batch = int(manager.S.shape[0])
+            if state_batch == 0:
+                manager.reset(default, batch=batch)
+            elif state_batch != batch:
+                raise ValueError(
+                    f"parameter {name!r} holds dynamic state for {state_batch} "
+                    f"batch rows but forward received batch={batch}; call "
+                    "reset() before changing batch size"
+                )
+            pair = self.pair_selectors[key]()
+            order = self.order_selectors[key](batch)
+            transformer = self.transformers[key]
+
+            def transform(e: torch.Tensor) -> torch.Tensor:
+                return transformer.apply(
+                    e, pair, order, transformer.operation_c, x=signal
+                )
+
+            z = manager.transition(
+                default,
+                manager.S,
+                manager.B_prev,
+                B,
+                transform,
+                None,
+                None,
+                None,
+                mask=rows,
+            )
+            valid = (rows > 0).reshape((batch,) + (1,) * len(manager.shape))
+            usable = torch.where(valid, z, manager.S.detach())
+            manager.step()
+            effective[name] = usable
+
+        params = {name: effective[self._canonical[name]] for name in self._canonical}
+        delta = self._sentiment_delta
+        if delta is not None:
+            shift = torch.as_tensor(delta).to(
+                device=B.device, dtype=torch.float32
+            ).reshape(-1)
+            if shift.numel() != batch:
+                raise ValueError(
+                    f"sentiment shift has {shift.numel()} rows, expected {batch}"
+                )
+            limit = float(self.config.weight_clamp)
+            for name, value in list(params.items()):
+                if name.endswith("bias"):
+                    broadcast = shift.reshape((batch,) + (1,) * (value.ndim - 1))
+                    params[name] = (value + broadcast).clamp(-limit, limit)
+
+        scalar_names = {
+            name
+            for name in params
+            if not self._original_shape[self._canonical[name]]
+        }
+
+        def call_one(
+            p: dict[str, torch.Tensor], a: tuple[Any, ...], k: dict[str, Any]
+        ) -> Any:
+            if scalar_names:
+                p = {
+                    name: value.reshape(()) if name in scalar_names else value
+                    for name, value in p.items()
+                }
+            return functional_call(self.module, p, a, k, tie_weights=False)
+
+        output = torch.vmap(
+            call_one,
+            in_dims=(
+                {name: 0 for name in params},
+                tuple(self._leaf_in_dims(value, batch) for value in args),
+                {key: self._leaf_in_dims(value, batch) for key, value in kwargs.items()},
+            ),
+        )(params, tuple(args), kwargs)
+        return self._squeeze_batch(output) if single_input else output
 
 
 def _resolve_checkpoint(checkpoint: str | Path) -> Path:
@@ -181,14 +350,27 @@ class DynamicGPT2Model(nn.Module):
             int(config.seed)
         )
 
-        self.wte = DynamicParameterModule(self.base.transformer.wte, config)
-        self.wpe = DynamicParameterModule(self.base.transformer.wpe, config)
-        self.h = nn.ModuleList(
-            [_DynamicBlock(block, config) for block in self.base.transformer.h]
+        # Sentiment is strictly opt-in: the base wrapper class is used when the
+        # flag is off, so the V1 path (including its RNG sequence) is unchanged.
+        wrapper_class = (
+            _SentimentParameterModule if config.enable_sentiment else DynamicParameterModule
         )
-        self.ln_f = DynamicParameterModule(self.base.transformer.ln_f, config)
+        self.wte = wrapper_class(self.base.transformer.wte, config)
+        self.wpe = wrapper_class(self.base.transformer.wpe, config)
+        self.h = nn.ModuleList(
+            [
+                _DynamicBlock(block, config, wrapper_class=wrapper_class)
+                for block in self.base.transformer.h
+            ]
+        )
+        self.ln_f = wrapper_class(self.base.transformer.ln_f, config)
         self.lm_head = _TiedLMHead(self.wte, self.base.lm_head)
         self._activation = ACT2FN[self.base.config.activation_function]
+
+        self.sentiment_pathway: SentimentPathway | None = None
+        self._sentiment_context: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
+        if config.enable_sentiment:
+            self.sentiment_pathway = self._build_sentiment_pathway()
 
     @property
     def hf_config(self):
@@ -350,6 +532,97 @@ class DynamicGPT2Model(nn.Module):
             wrapper.reset(batch=batch)
 
     # ------------------------------------------------------------------
+    # V2-A sentiment plumbing
+    # ------------------------------------------------------------------
+    def _build_sentiment_pathway(self) -> SentimentPathway:
+        """Construct the additive pathway from the wrappers' frozen biases."""
+        shapes: OrderedDict[str, tuple[int, ...]] = OrderedDict()
+        for module_name, module in self.named_modules():
+            if not isinstance(module, DynamicParameterModule):
+                continue
+            for name, tensor in module._default.items():
+                if not name.endswith("bias") or tensor.numel() == 0:
+                    continue
+                key = f"{module_name}.{name}" if module_name else name
+                shapes[key] = tuple(tensor.shape)
+        pathway = SentimentPathway(
+            self.config, shapes, hidden_size=int(self.base.config.n_embd)
+        )
+        pathway.set_bias_defaults(self._sentiment_bias_defaults())
+        return pathway
+
+    def _sentiment_bias_defaults(self) -> dict[str, torch.Tensor]:
+        """Frozen bias defaults keyed exactly as the pathway's shapes."""
+        values: dict[str, torch.Tensor] = {}
+        for module_name, module in self.named_modules():
+            if not isinstance(module, DynamicParameterModule):
+                continue
+            for name, tensor in module._default.items():
+                if not name.endswith("bias") or tensor.numel() == 0:
+                    continue
+                key = f"{module_name}.{name}" if module_name else name
+                values[key] = tensor.detach()
+        return values
+
+    def _snapshot_dynamic_state(self):
+        """Save dynamic state *and* selector RNG before a probe forward."""
+        state = [
+            (manager.S.detach().clone(), manager.B_prev.detach().clone())
+            for wrapper in self.wrapped_modules
+            for manager in wrapper.state_managers.values()
+        ]
+        generators: list[tuple[torch.Generator, torch.Tensor]] = []
+        seen: set[int] = set()
+
+        def add_generator(generator: Any) -> None:
+            if isinstance(generator, torch.Generator) and id(generator) not in seen:
+                seen.add(id(generator))
+                generators.append((generator, generator.get_state().clone()))
+
+        for wrapper in self.wrapped_modules:
+            # Every private sampler lives under the wrapper: the collective
+            # layer's direction readout is an nn.Module, while its starting
+            # offset sampler is a plain object holding its own generator.
+            for module in wrapper.modules():
+                add_generator(getattr(module, "_generator", None))
+                add_generator(getattr(getattr(module, "sampler", None), "_generator", None))
+        return state, generators
+
+    def _restore_dynamic_state(self, snapshot) -> None:
+        """Undo a probe forward exactly, including sampled operation indices."""
+        state, generators = snapshot
+        index = 0
+        for wrapper in self.wrapped_modules:
+            for manager in wrapper.state_managers.values():
+                saved_S, saved_B = state[index]
+                index += 1
+                manager.S = saved_S.detach().clone()
+                manager.B_prev = saved_B.detach().clone()
+                manager._clear_pending()
+        for generator, saved in generators:
+            generator.set_state(saved)
+
+    @contextmanager
+    def _sentiment_delta_context(self, delta: torch.Tensor | None):
+        """Set/unset the per-row bias shift on every sentiment-aware wrapper."""
+        wrappers = self.wrapped_modules
+        previous = [getattr(wrapper, "_sentiment_delta", None) for wrapper in wrappers]
+        try:
+            for wrapper in wrappers:
+                wrapper._sentiment_delta = delta
+            yield
+        finally:
+            for wrapper, old in zip(wrappers, previous):
+                wrapper._sentiment_delta = old
+
+    @staticmethod
+    def _pool_hidden(hidden_steps: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+        """Masked mean of final-layer hidden states over the sequence."""
+        weights = mask.to(dtype=hidden_steps.dtype).unsqueeze(-1)
+        total = weights.sum(dim=1).clamp(min=1.0)
+        return (hidden_steps * weights).sum(dim=1) / total
+
+    # ------------------------------------------------------------------
     # Token-step forward
     # ------------------------------------------------------------------
     def forward(
@@ -360,6 +633,7 @@ class DynamicGPT2Model(nn.Module):
         inputs_embeds: torch.Tensor | None = None,
         past_key_values: tuple | None = None,
         use_cache: bool = False,
+        sentiment_labels: torch.Tensor | None = None,
         **kwargs: Any,
     ) -> DynamicLMOutput:
         if input_ids.ndim != 2:
@@ -380,9 +654,6 @@ class DynamicGPT2Model(nn.Module):
 
         if past_key_values is None:
             past_len = 0
-            cache: list[tuple[list[torch.Tensor], list[torch.Tensor]]] = [
-                ([], []) for _ in self.h
-            ]
         else:
             if len(past_key_values) != len(self.h):
                 raise ValueError(
@@ -390,9 +661,6 @@ class DynamicGPT2Model(nn.Module):
                     f"expected {len(self.h)}"
                 )
             past_len = int(past_key_values[0][0].shape[2])
-            # Keep each cached key/value tensor whole: iterating a tensor would
-            # split it along the batch axis and break the stacked attention.
-            cache = [([k], [v]) for k, v in past_key_values]
         if past_len + seq > n_positions:
             raise ValueError(
                 f"sequence length {past_len + seq} exceeds n_positions={n_positions}"
@@ -413,73 +681,135 @@ class DynamicGPT2Model(nn.Module):
                 )
             key_mask = mask.reshape(batch, total) > 0
 
-        logits_steps: list[torch.Tensor] = []
-        for offset in range(seq):
-            position = past_len + offset
-            valid = key_mask[:, position].to(dtype=torch.float32)
-            token_ids = input_ids[:, offset : offset + 1]
-            positions = torch.arange(
-                position, position + 1, device=device
-            ).expand(batch, 1)
+        def make_cache() -> list[tuple[list[torch.Tensor], list[torch.Tensor]]]:
+            if past_key_values is None:
+                return [([], []) for _ in self.h]
+            # Keep each cached key/value tensor whole: iterating a tensor would
+            # split it along the batch axis and break the stacked attention.
+            return [([k], [v]) for k, v in past_key_values]
 
-            # Explicit activation features keep the collective bias conditioned
-            # on the current token, not on integer token IDs.
-            token_features = (
-                inputs_embeds[:, offset : offset + 1]
-                if inputs_embeds is not None
-                else self.wte.module(token_ids)
+        def run_steps(bias_delta: torch.Tensor | None):
+            cache = make_cache()
+            logits_steps: list[torch.Tensor] = []
+            hidden_steps: list[torch.Tensor] = []
+            # One shift per sequence, held fixed for every token in this call.
+            with self._sentiment_delta_context(bias_delta):
+                for offset in range(seq):
+                    position = past_len + offset
+                    valid = key_mask[:, position].to(dtype=torch.float32)
+                    token_ids = input_ids[:, offset : offset + 1]
+                    positions = torch.arange(
+                        position, position + 1, device=device
+                    ).expand(batch, 1)
+
+                    # Explicit activation features keep the collective bias
+                    # conditioned on the current token, not on integer IDs.
+                    token_features = (
+                        inputs_embeds[:, offset : offset + 1]
+                        if inputs_embeds is not None
+                        else self.wte.module(token_ids)
+                    )
+                    position_features = self.wpe.module(positions)
+                    token_emb = self.wte(
+                        token_ids, features=token_features, row_mask=valid
+                    )
+                    position_emb = self.wpe(
+                        positions, features=position_features, row_mask=valid
+                    )
+                    hidden = token_emb + position_emb
+
+                    for layer_index, block in enumerate(self.h):
+                        ln1 = block.ln_1(hidden, row_mask=valid)
+                        qkv = block.attn.projections(ln1, valid)
+                        query, key, value = qkv.split(block.attn.split_size, dim=2)
+                        shape = (
+                            batch,
+                            1,
+                            block.attn.num_heads,
+                            block.attn.head_dim,
+                        )
+                        query = query.view(shape).transpose(1, 2)
+                        key = key.view(shape).transpose(1, 2)
+                        value = value.view(shape).transpose(1, 2)
+
+                        # Past keys/values were computed with their own
+                        # effective weights; the cache is causal by design.
+                        keys, values = cache[layer_index]
+                        keys.append(key)
+                        values.append(value)
+                        key_stack = torch.cat(keys, dim=2)
+                        value_stack = torch.cat(values, dim=2)
+
+                        scores = (query * block.attn.scaling) @ key_stack.transpose(
+                            -1, -2
+                        )
+                        length = int(key_stack.shape[2])
+                        allowed = key_mask[:, :length].reshape(batch, 1, 1, length)
+                        scores = scores.masked_fill(
+                            ~allowed, torch.finfo(scores.dtype).min
+                        )
+                        weights = torch.softmax(scores, dim=-1)
+                        weights = torch.where(
+                            allowed.any(dim=-1, keepdim=True),
+                            weights,
+                            torch.zeros_like(weights),
+                        )
+                        context = (weights @ value_stack).transpose(1, 2).reshape(
+                            batch, 1, -1
+                        )
+                        attended = block.attn.output(context, valid)
+                        hidden = hidden + attended
+
+                        ln2 = block.ln_2(hidden, row_mask=valid)
+                        up = block.mlp.c_fc(ln2, row_mask=valid)
+                        down = block.mlp.c_proj(self._activation(up), row_mask=valid)
+                        hidden = hidden + down
+
+                    hidden = self.ln_f(hidden, row_mask=valid)
+                    hidden_steps.append(hidden)
+                    logits_steps.append(self.lm_head(hidden))
+
+            result_cache = (
+                tuple((torch.cat(k, dim=2), torch.cat(v, dim=2)) for k, v in cache)
+                if use_cache
+                else None
             )
-            position_features = self.wpe.module(positions)
-            token_emb = self.wte(token_ids, features=token_features, row_mask=valid)
-            position_emb = self.wpe(
-                positions, features=position_features, row_mask=valid
+            return (
+                torch.cat(logits_steps, dim=1),
+                torch.cat(hidden_steps, dim=1),
+                result_cache,
             )
-            hidden = token_emb + position_emb
 
-            for layer_index, block in enumerate(self.h):
-                ln1 = block.ln_1(hidden, row_mask=valid)
-                qkv = block.attn.projections(ln1, valid)
-                query, key, value = qkv.split(block.attn.split_size, dim=2)
-                shape = (batch, 1, block.attn.num_heads, block.attn.head_dim)
-                query = query.view(shape).transpose(1, 2)
-                key = key.view(shape).transpose(1, 2)
-                value = value.view(shape).transpose(1, 2)
+        sentiment_logits: torch.Tensor | None = None
+        shift: torch.Tensor | None = None
+        if self.config.enable_sentiment:
+            pathway = self.sentiment_pathway
+            if pathway is None:
+                raise RuntimeError("sentiment pathway is missing despite being enabled")
+            # A fresh prompt gets one probe pass to pool final-layer hidden
+            # states. Incremental generation reuses that sequence's context.
+            reuse = (
+                self._sentiment_context is not None
+                and past_key_values is not None
+                and int(self._sentiment_context[0].shape[0]) == batch
+            )
+            if not reuse:
+                snapshot = self._snapshot_dynamic_state()
+                try:
+                    _, probe_hidden, _ = run_steps(None)
+                finally:
+                    self._restore_dynamic_state(snapshot)
+                pooled_probe = self._pool_hidden(
+                    probe_hidden, key_mask[:, past_len:total]
+                ).detach()
+                S = pathway.sample_S(self._sentiment_bias_defaults(), batch=batch)
+                v = pathway.valence(pooled_probe)
+                self._sentiment_context = (S, v, pooled_probe)
+            S, v, pooled = self._sentiment_context
+            shift = pathway.bias_shift(S, v.detach())
+            sentiment_logits = pathway.classify(pooled)
 
-                # Past keys/values were computed with their own effective
-                # weights; the cache is causal by construction.
-                keys, values = cache[layer_index]
-                keys.append(key)
-                values.append(value)
-                key_stack = torch.cat(keys, dim=2)
-                value_stack = torch.cat(values, dim=2)
-
-                scores = (query * block.attn.scaling) @ key_stack.transpose(-1, -2)
-                length = int(key_stack.shape[2])
-                allowed = key_mask[:, :length].reshape(batch, 1, 1, length)
-                scores = scores.masked_fill(
-                    ~allowed, torch.finfo(scores.dtype).min
-                )
-                weights = torch.softmax(scores, dim=-1)
-                weights = torch.where(
-                    allowed.any(dim=-1, keepdim=True),
-                    weights,
-                    torch.zeros_like(weights),
-                )
-                context = (weights @ value_stack).transpose(1, 2).reshape(
-                    batch, 1, -1
-                )
-                attended = block.attn.output(context, valid)
-                hidden = hidden + attended
-
-                ln2 = block.ln_2(hidden, row_mask=valid)
-                up = block.mlp.c_fc(ln2, row_mask=valid)
-                down = block.mlp.c_proj(self._activation(up), row_mask=valid)
-                hidden = hidden + down
-
-            hidden = self.ln_f(hidden, row_mask=valid)
-            logits_steps.append(self.lm_head(hidden))
-
-        logits = torch.cat(logits_steps, dim=1)
+        logits, _, cache = run_steps(shift)
         loss = None
         if labels is not None:
             shifted_labels = labels.to(device)[:, 1:].contiguous()
@@ -491,16 +821,25 @@ class DynamicGPT2Model(nn.Module):
                 )
             else:
                 loss = logits.sum() * 0
-        result_cache = (
-            tuple((torch.cat(k, dim=2), torch.cat(v, dim=2)) for k, v in cache)
-            if use_cache
-            else None
-        )
+        if sentiment_logits is not None and sentiment_labels is not None:
+            targets = sentiment_labels.to(device).reshape(-1)
+            num_labels = int(self.config.sentiment_num_labels)
+            if targets.numel() != batch:
+                raise ValueError(
+                    f"sentiment_labels has {targets.numel()} entries, expected {batch}"
+                )
+            aux = F.cross_entropy(
+                sentiment_logits.reshape(-1, num_labels).float(), targets,
+                ignore_index=-100,
+            )
+            aux_loss = float(self.config.sentiment_aux_weight) * aux
+            loss = aux_loss if loss is None else loss + aux_loss
         return DynamicLMOutput(
             loss=loss,
             logits=logits,
-            past_key_values=result_cache,
-            cache=result_cache,
+            past_key_values=cache,
+            cache=cache,
+            sentiment_logits=sentiment_logits,
         )
 
     # ------------------------------------------------------------------
@@ -574,4 +913,4 @@ class DynamicGPT2Model(nn.Module):
         return result
 
 
-__all__ = ["DynamicGPT2Model", "DynamicLMOutput"]
+__all__ = ["DynamicGPT2Model", "DynamicLMOutput", "SentimentPathway"]
