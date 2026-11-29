@@ -39,6 +39,21 @@ class DynamicConfig:
     seed: int = 0
     lambda_bias: float = 1.0
     enable_kd: bool = False
+    enable_sentiment: bool = False
+    sentiment_lambda: float = 1.0
+    sentiment_alpha_init: float = 0.0
+    sentiment_k: float = 1.0
+    sentiment_sigma_min: float = 0.01
+    sentiment_sigma_max: float = 0.5
+    sentiment_eps: float = 0.05
+    sentiment_aux_weight: float = 0.1
+    sentiment_num_labels: int = 2
+    enable_stage1: bool = False
+    stage1_unfreeze_top_n: int = 0
+    dataset_path: str = ""
+    dataset_format: str = "jsonl"
+    text_field: str = "text"
+    label_field: str = "label"
 
     def to_dict(self) -> dict[str, Any]:
         """Return plain Python values suitable for YAML/JSON serialization."""
