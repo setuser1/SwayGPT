@@ -3,6 +3,7 @@ name = "dynamic-gpt2"
 version = "0.0.0"
 description = "Experimental dynamic-neuron architecture on GPT-2 (spec first, see spec/SPEC-dynamic-gpt2.md)"
 requires-python = ">=3.11"
+dependencies = ["PyYAML>=6"]
 
 [project.optional-dependencies]
 dev = ["pytest>=8", "pytest-cov>=5"]
