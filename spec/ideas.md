@@ -34,3 +34,14 @@ The human wants multiple adaptive methods compared, not a single configuration d
 5. Evaluation discipline: matched parameter count AND matched inference compute/memory; multiple seeds; held-out LM loss/perplexity; reasoning benchmarks if any "intelligence" claim is made; report negative and unstable results alongside positive ones.
 
 No superiority claim is valid until this matrix produces evidence.
+
+## Comparison visualizer (planned, not built)
+
+Human direction (2026-11-29): build a visualizer showing how the dynamic architecture compares with original GPT-2 and locally installed models (`huihui-qwen3.5-9b-abliterated`, `gemma4:e4b-mlx`, plus others). Requirements when built:
+- Compare at matched inference compute/memory as well as parameter count; label model sizes explicitly.
+- Show LM loss/perplexity, latency, memory, and any reasoning metric with multiple seeds and uncertainty.
+- Include the ablation variants from the iteration matrix, not just one dynamic config.
+- Mark "not yet trained" states honestly; do not render placeholder or empty charts.
+- Deliver as a standalone canvas artifact (`.canvas.tsx`) once real evaluation data exists.
+
+Status: planned. No data or canvas yet because the dynamic model is untrained.
