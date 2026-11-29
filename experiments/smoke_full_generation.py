@@ -7,9 +7,13 @@ budget keeps the run inside the controller's 600 s command window; if it is
 exhausted early the JSON summary reports the exact completed step count with
 ``status: "incomplete_time_budget"`` -- never a fabricated completion.
 
-Usage::
+Usage (installed package)::
 
-    python3 experiments/smoke_full_generation.py \
+    dynamic-gpt2-smoke --max-steps 128 --time-budget 560 --device cpu
+
+Usage (uninstalled checkout; no in-file sys.path bootstrap is needed)::
+
+    PYTHONPATH=src python3 -m experiments.smoke_full_generation \
         --max-steps 128 --time-budget 560 --device cpu
 """
 
@@ -17,14 +21,9 @@ from __future__ import annotations
 
 import argparse
 import json
-import sys
 import time
-from pathlib import Path
 
 import torch
-
-# Run directly from a checkout: pytest supplies pythonpath, this script does not.
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from dynamic_gpt2.config import DynamicConfig
 from dynamic_gpt2.model import DynamicGPT2Model

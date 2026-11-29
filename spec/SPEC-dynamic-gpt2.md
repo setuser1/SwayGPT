@@ -1,6 +1,19 @@
 # Spec: Dynamic GPT-2 (Experimental Architecture) — V1
 
-Status: **proposed — awaiting approval**. No product code has been written.
+Status: **implemented V1 — open questions remaining**. The mechanisms below
+have been implemented and exercised by the unit suite; §19 questions that were
+not settled by the human were answered by *provisional implementation calls*
+recorded in `spec/decisions.md`, and the human-authorized weight-range override
+(`spec/SPEC-weight-range-override.md`) waives the original-weight preservation
+and checksum clauses. §§0–11 remain the mathematical/design description;
+§§12–13 and §20 have been updated to describe the implemented tree and commands.
+This status is not a claim that the open questions were human-approved.
+
+Implementation note (2026-11-29): `W_def` is the reinitialized
+`models/gpt2-uniform20` checkpoint (all parameters in `[-20,20]`), not the
+pretrained GPT-2 tensors; state is Markov per batch sequence (Q11) rather than
+a per-position history; KD is off by default. All of these are attributed in
+`spec/decisions.md` or the override delta.
 
 Human clarification (2026-11-28): the model runs at its **normal (pretrained) weights**; what the new mechanisms learn is **how to shift those weights**, conditioned on the input. Therefore the operating point remains `W_def` and every dynamic quantity is a *shift* relative to `W_def`. This does not remove reset-and-retention; it fixes the representation of retained state as a delta, not a replacement weight. See §2.7 and Open Question 4.
 
@@ -9,11 +22,11 @@ Location: `/Users/tink/Documents/DynamTransform/spec/SPEC-dynamic-gpt2.md`
 
 ---
 
-## 0. Assumptions I am making (correct me before implementation)
+## 0. Assumptions carried into the implementation (provisional calls see `spec/decisions.md`)
 
 1. Foundation is Hugging Face `GPT2LMHeadModel` (`gpt2`, 12 layers, 768 hidden), not a from-scratch reimplementation.
 2. PyTorch 2.13, Python 3.14, Apple MPS device; `transformers` 5.24.1 installed. No CUDA available here.
-3. Original pretrained parameters are frozen and never overwritten; all new parameters are separate tensors.
+3. Original pretrained parameters are frozen and never overwritten; all new parameters are separate tensors. (Superseded as the *operating point* by the human-authorized weight-range override: `W_def` is the reinitialized checkpoint. See `spec/SPEC-weight-range-override.md`.)
 4. "Neuron" means **one scalar parameter** (one matrix element, one bias element, one embedding-table element). A linear layer is a collection of neurons.
 5. The collective input layer is instantiated **per dynamic module**, over that module's input features. A single scalar `G_t` cannot meaningfully serve both a 768-wide embedding and a 768×3072 MLP matrix without a defined mapping.
 6. Dynamic state is **per (module, parameter element, batch sequence, token position)** — never shared across unrelated sequences.
@@ -295,9 +308,14 @@ Metrics to log: `max|z|`, `max|Δ|`, `|G|`, `p`, entropy, op/order frequencies, 
 
 ---
 
-## 9. Training strategy (proposed, gated)
+## 9. Training strategy (Stage 0 implemented; Stage 1 deferred)
 
-- **Stage 0 (required first):** freeze all GPT-2 parameters. Train only new mechanisms with LM loss on a small fixed corpus plus knowledge-distillation KL against the frozen original model on the same inputs. This protects language capability while the dynamics are learned.
+- **Stage 0 (required first):** freeze all GPT-2 parameters. Train only new
+  mechanisms with LM loss on a small fixed corpus plus knowledge-distillation
+  KL against the frozen original model on the same inputs. This protects
+  language capability while the dynamics are learned. **Implemented** in
+  `src/dynamic_gpt2/training.py` (`Stage0Trainer`); KD is optional and off by
+  default because the student base is reinitialized (see `spec/decisions.md`).
 - **Stage 1 (optional, after Stage 0 evidence):** selectively unfreeze upper transformer blocks or adapters with a small LR; compare against Stage 0.
 - **Loss:** `L = L_LM + β·H(p) + κ·stability_penalty + η·drift_penalty + τ·KD`.
 - **Discrete decisions:** straight-through Gumbel-Softmax in V1; policy-gradient with a baseline held in reserve if estimator bias proves harmful. Stochasticity preserved with `ε` and entropy throughout.
@@ -316,7 +334,7 @@ No condition is dropped to make results look better; ablations that are unstable
 
 ---
 
-## 11. Incremental implementation plan (foundations → experiments)
+## 11. Incremental implementation plan (all steps executed; see the SDD ledger)
 
 0. **Foundations (this turn):** install deps; create structure; approve this spec.
 1. Synthetic network: weight-conditioned offset sampling; test both μ and σ depend on `w_j`; bounds test.
@@ -335,31 +353,51 @@ Each step is a separate reviewed task with tests before the next step.
 
 ---
 
-## 12. Project structure (scaffolded this turn)
+## 12. Project structure (implemented V1)
 
 ```
-spec/SPEC-dynamic-gpt2.md      this document
-src/dynamic_gpt2/              implementation modules (empty for now)
-tests/unit/                    mechanism unit tests (empty for now)
-experiments/                   ablation runners (empty for now)
-configs/                       YAML/JSON experiment configs (empty for now)
-docs/                          generated reports and diagrams (empty for now)
-pyproject.toml                 dependency declaration
+spec/SPEC-dynamic-gpt2.md      this document (design source of truth)
+spec/decisions.md              provisional calls answering §19 (not human approvals)
+spec/SPEC-weight-range-override.md   human-authorized W_def deviation
+configs/v1.yaml                default DynamicConfig values
+src/dynamic_gpt2/
+    config.py                  DynamicConfig
+    distributions.py           StartingOffsetSampler
+    collective.py              GlobalBiasAggregator, GlobalBiasDirectionSelector, CollectiveInputLayer
+    operations.py              operation transforms, pair/order selectors
+    state.py                   DynamicNeuronStateManager (§2.7 transition)
+    modules.py                 DynamicParameterModule (functional_call wrapper)
+    model.py                   DynamicGPT2Model (checkpoint + KV-cache decode)
+    training.py                Stage0Trainer, set_seed, counters
+    weight_range.py            checkpoint reinitialization helper
+tests/unit/                    mechanism unit tests (python3 -m pytest -q)
+scripts/build_uniform_gpt2.py  one-time checkpoint bootstrap
+experiments/ablate.py          §10 ablation matrix runner (CLI)
+experiments/smoke_full_generation.py  out-of-band 128-step full-checkpoint smoke
+pyproject.toml                 dependencies and console-script entry points
 ```
 
-Planned module names: `StartingOffsetSampler`, `GlobalBiasAggregator`, `GlobalBiasDirectionSelector`, `CollectiveInputLayer`, `AdaptiveNeuron`, `OperationPairSelector`, `OperationOrderSelector`, `DynamicWeightTransformer`, `DynamicNeuronStateManager`, `DynamicGPT2Model`.
+Implemented module names: `StartingOffsetSampler`, `GlobalBiasAggregator`,
+`GlobalBiasDirectionSelector`, `CollectiveInputLayer`, adaptive operation
+transform and pair/order selectors, `DynamicNeuronStateManager`,
+`DynamicParameterModule`, `DynamicGPT2Model`.
 
 ---
 
-## 13. Commands (planned, not yet runnable)
+## 13. Commands (implemented)
 
 ```
-python3 -m pip install -r requirements.txt       # or: pip install -e .
-python3 -m pytest tests/unit -q
-python3 -m pytest tests/unit -q --cov=src/dynamic_gpt2
-python3 -m experiments.run --config configs/baseline.yaml
-python3 -c "from transformers import GPT2LMHeadModel; GPT2LMHeadModel.from_pretrained('gpt2')"
+python3 -m pip install -e ".[dev]"               # torch, transformers, PyYAML, pytest
+dynamic-gpt2-build-checkpoint                    # one-time bootstrap (network)
+python3 -m pytest -q
+python3 -m pytest -q --cov=dynamic_gpt2
+dynamic-gpt2-ablate --tiny --steps 2 --seed 0
+dynamic-gpt2-smoke --max-steps 128 --time-budget 560 --device cpu
 ```
+
+From an uninstalled checkout the same CLIs run as modules with
+`PYTHONPATH=src python3 -m experiments.ablate ...` (and
+`PYTHONPATH=src python3 scripts/build_uniform_gpt2.py`); see the README.
 
 ---
 
@@ -437,6 +475,13 @@ Conventions: snake_case; explicit shape comments; no in-place ops on frozen para
 
 ---
 
-## 20. Approval gate
+## 20. Approval gate — historical; V1 gate closed
 
-This document is the deliverable you asked for before extensive code. Nothing beyond dependency installation and empty-directory scaffolding has been created. **Please approve, or name the open questions you want answered first.** After approval, the next artifact is an implementation plan derived from §11, then code one incremental step at a time.
+This document was originally the pre-code deliverable. V1 has since been
+implemented task-by-task against the plan in
+`docs/superpowers/plans/2026-11-29-dynamic-gpt2.md`; the current state is
+**implemented V1 with open questions remaining**. The gate now applies only to
+changes beyond V1: changing the exact equations in §2, adopting a learned
+`λ`, unfreezing checkpoint parameters, or changing the §10 matrix requires
+explicit human approval. Any further provisional call must be recorded in
+`spec/decisions.md` with a date and a reason — never attributed to the human.

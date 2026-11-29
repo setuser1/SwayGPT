@@ -3,10 +3,22 @@ name = "dynamic-gpt2"
 version = "0.0.0"
 description = "Experimental dynamic-neuron architecture on GPT-2 (spec first, see spec/SPEC-dynamic-gpt2.md)"
 requires-python = ">=3.11"
-dependencies = ["PyYAML>=6"]
+dependencies = [
+    "PyYAML>=6",
+    "torch>=2.13",
+    "transformers>=5.24",
+]
 
 [project.optional-dependencies]
 dev = ["pytest>=8", "pytest-cov>=5"]
+
+# Install with `python3 -m pip install -e .` to get these CLIs. From an
+# uninstalled checkout the same entry points are reachable as
+# `PYTHONPATH=src python3 -m experiments.ablate ...` etc., with no sys.path hack.
+[project.scripts]
+dynamic-gpt2-build-checkpoint = "scripts.build_uniform_gpt2:main"
+dynamic-gpt2-ablate = "experiments.ablate:main"
+dynamic-gpt2-smoke = "experiments.smoke_full_generation:main"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
@@ -18,4 +30,7 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]
-where = ["src"]
+# `src` holds the library; `experiments` and `scripts` are included as namespace
+# packages so the console scripts above resolve in an installed/editable tree.
+where = ["src", "."]
+include = ["dynamic_gpt2*", "experiments*", "scripts*"]

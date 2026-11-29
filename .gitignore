@@ -3,3 +3,11 @@ __pycache__/
 *.py[cod]
 .pytest_cache/
 .coverage
+
+# Generated evaluation/smoke artifacts (never source files)
+experiments/results/*.json
+*.log
+
+# Local build artifacts from `pip install -e .` / wheel builds
+build/
+*.egg-info/

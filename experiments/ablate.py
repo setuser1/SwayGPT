@@ -7,27 +7,26 @@ built models so patches never stack, and each condition is trained with the
 same seed, data and schedule.  A JSON record (seed + full config + per-step
 §8 counters + checksum proof) is written to ``experiments/results/``.
 
-Usage::
+Usage (installed package)::
 
-    python3 experiments/ablate.py --tiny --steps 2 --seed 0
-    python3 experiments/ablate.py --steps 2 --seed 0 --out experiments/results
+    dynamic-gpt2-ablate --tiny --steps 2 --seed 0
+    dynamic-gpt2-ablate --steps 2 --seed 0 --out experiments/results
+
+Usage (uninstalled checkout; no in-file sys.path bootstrap is needed)::
+
+    PYTHONPATH=src python3 -m experiments.ablate --tiny --steps 2 --seed 0
 """
 
 from __future__ import annotations
 
 import argparse
 import json
-import sys
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
 import torch
 from transformers import GPT2Config
-
-# Running directly from a checkout: pytest supplies pythonpath, this script does not.
-REPO = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(REPO / "src"))
 
 from dynamic_gpt2.config import DynamicConfig
 from dynamic_gpt2.model import DynamicGPT2Model
@@ -40,6 +39,7 @@ from dynamic_gpt2.training import (
     set_seed,
 )
 
+REPO = Path(__file__).resolve().parents[1]
 DEFAULT_RESULTS = REPO / "experiments" / "results"
 
 
@@ -75,8 +75,13 @@ def build_conditions() -> tuple[AblationCondition, ...]:
     )
 
 
-def _identity_transform(e, pair, order, c):
-    """Adaptive-off replacement: two operations become the identity."""
+def _identity_transform(e, pair, order, c, x=None):
+    """Adaptive-off replacement: two operations become the identity.
+
+    ``x`` is the current-token feature tensor passed by the dynamic wrapper to
+    operation transforms; it is unused here but must be accepted so the patch
+    stays call-compatible with the real ``apply(e, pair, order, c, x=...)``.
+    """
     return e.to(dtype=torch.float32)
 
 
