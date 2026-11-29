@@ -91,6 +91,37 @@ def test_masked_rows_have_zero_offsets_bias_and_direction(mask):
     assert torch.equal(d[[0, 2]], d_ref[[0, 2]])
 
 
+@pytest.mark.parametrize(
+    "element_mask",
+    [
+        torch.tensor([[1.0, 0.0, 0.0, 1.0], [0.0, 0.0, 0.0, 0.0]]),
+        torch.tensor([[False, True, True, False], [False, False, False, False]]),
+    ],
+    ids=["float-outer", "bool-inner"],
+)
+def test_per_neuron_mask_zeroes_offsets_and_keeps_partial_row_direction(element_mask):
+    x = torch.randn(2, 4)
+    masked = _layer()
+    unmasked = _layer()  # same seed: identical draws, no mask applied
+
+    G, d, B, a = masked.forward(x, mask=element_mask)
+    _, _, _, a_ref = unmasked.forward(x)
+
+    valid = element_mask.bool()
+    # Individual masked neurons are zero; valid neurons keep their raw draw.
+    assert torch.equal(a[~valid], torch.zeros(int((~valid).sum())))
+    assert torch.equal(a[valid], a_ref[valid])
+    # Partial row sums valid neurons only; the fully masked row is all zero.
+    assert torch.equal(G[0], a[0][valid[0]].sum(dim=0, keepdim=True))
+    assert torch.equal(G[1], torch.zeros(1))
+    # The partial row keeps one shared ±1 direction; the masked row has none.
+    assert torch.equal(d[0].abs(), torch.ones(1))
+    assert set(d[0].unique().tolist()) <= {-1.0, 1.0}
+    assert torch.equal(d[1], torch.zeros(1))
+    assert torch.equal(B, d * G)
+    assert torch.equal(B[1], torch.zeros(1))
+
+
 def test_same_seed_reproduces_outputs():
     x = torch.randn(4, 4)
     first, second = _layer(seed=42), _layer(seed=42)

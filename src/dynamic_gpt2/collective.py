@@ -212,9 +212,13 @@ class CollectiveInputLayer(nn.Module):
 
         element = row.expand(batch, self.input_width)
         if row.shape[1] == self.input_width:
-            # A row counts as masked only when every one of its neurons is masked.
-            row = row.min(dim=-1, keepdim=True).values
-        return element.contiguous(), row
+            # A row is valid if any of its neurons is valid: a partially
+            # masked row still has one shared ±1 direction, while a fully
+            # masked row has none.
+            row = (row > 0).any(dim=-1, keepdim=True)
+        else:
+            row = row > 0
+        return element.contiguous(), row.to(dtype=torch.float32)
 
     def forward(
         self, x: torch.Tensor, mask: torch.Tensor | None = None
