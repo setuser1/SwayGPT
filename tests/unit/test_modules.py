@@ -36,6 +36,19 @@ def _linear(in_features: int = 3, out_features: int = 2) -> nn.Linear:
     return nn.Linear(in_features, out_features)
 
 
+class _Conv1DLike(nn.Module):
+    """HF Conv1D layout: ``weight[input, output]`` and ``bias[output]``."""
+
+    def __init__(self, in_features: int = 4, out_features: int = 3) -> None:
+        super().__init__()
+        self.nf = out_features
+        self.weight = nn.Parameter(torch.randn(in_features, out_features))
+        self.bias = nn.Parameter(torch.randn(out_features))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return x @ self.weight + self.bias
+
+
 def test_wrapped_linear_output_differs_from_original_after_one_step():
     base = _linear()
     x = torch.randn(2, 3)
@@ -170,6 +183,41 @@ def test_direction_readout_is_checkpoint_ready_before_first_call():
     wrapped = DynamicParameterModule(_linear(), DynamicConfig())
     assert "collective.direction_selector.q" in wrapped.state_dict()
     assert wrapped.collective.direction_selector.q.shape == (1, 3)
+
+
+def test_conv1d_weight_stat_uses_the_input_feature_axis():
+    """Finding 3: RMS(W[j, :]) must vary across input neurons, not collapse."""
+    torch.manual_seed(77)
+    module = _Conv1DLike(in_features=4, out_features=3)
+    wrapped = DynamicParameterModule(module, DynamicConfig(seed=5))
+
+    stat = wrapped.collective.weight_stat
+    expected = torch.sqrt(module.weight.detach().float().pow(2).mean(dim=1))
+
+    assert wrapped.collective.input_width == 4
+    assert stat.shape == (4,)
+    torch.testing.assert_close(stat, expected)
+    assert stat.std() > 0.0  # not a single scalar broadcast to all neurons
+    assert torch.equal(module.weight.detach(), module.weight.detach())
+
+
+def test_trained_direction_readout_survives_forward_without_rebuild():
+    """Finding 3: the first forward must not replace a trained q readout."""
+    wrapped = DynamicParameterModule(_linear(), DynamicConfig(seed=9))
+    selector = wrapped.collective.direction_selector
+    with torch.no_grad():
+        selector.q.fill_(0.7)
+    before = selector.q.detach().clone()
+    q_object = selector.q
+    shape_before = wrapped.state_dict()["collective.direction_selector.q"].shape
+
+    out = wrapped(torch.randn(2, 3))
+
+    assert out.shape == (2, 2)
+    assert wrapped.collective.direction_selector is selector
+    assert wrapped.collective.direction_selector.q is q_object
+    assert torch.equal(selector.q.detach(), before)
+    assert wrapped.state_dict()["collective.direction_selector.q"].shape == shape_before
 
 
 def test_module_without_parameters_is_rejected():

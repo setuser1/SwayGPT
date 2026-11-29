@@ -51,7 +51,11 @@ Buffers (causal mask, position ids) are never neurons.
 
 ### Q9 — source of add/sub parameter `c`
 **Our call (provisional, not a human decision):** `c = tanh(X_j) · s_j`, with a
-learned per-element `s_j` separate from `W_def`.
+learned per-element `s_j` separate from `W_def`. Implemented exactly in
+`DynamicWeightTransformer`: `operation_c["add"]`/`["sub"]` are `s_j`, and the
+current-token feature vector `x` is threaded into `apply` by the module wrapper.
+Mul uses `c = softplus(m_j)` with `m_j` the learned raw parameter (identity at
+init via `m = log(e − 1)`), as specified in §2.6.
 
 ### Q10 — discrete estimator
 **Our call (provisional, not a human decision):** Straight-through
@@ -113,6 +117,37 @@ to execute Task 10 and are reversible.
   "both" also stands for the spec's hybrid-direction / retention-on /
   reverse-bias-on / random-order settings, so the matrix has one row per
   changed axis rather than duplicate rows.
+
+## Fix wave F1 — implementation calls (2026-11-29)
+
+These are explicit, dated **our calls** made while repairing findings 1–3. None
+was requested or approved by the human; all are reversible.
+
+- **Feature-to-neuron alignment for `c` (2026-11-29, our call):** a parameter
+  with `n` flattened neurons and a current-token feature vector of width `D`
+  uses `x_j = x[j % D]`. This keeps `c = tanh(x_j) · s_j` input-derived for
+  every parameter shape (weights, biases, embeddings, norms) without inventing
+  an unspec'd learned projection. `DynamicParameterModule` always passes the
+  real current-token features; standalone `apply` calls without `x` use `e` as
+  the feature proxy (identity at init is preserved because `s = 0`).
+- **Discrete-index gradient estimator (2026-11-29, our call):** pair/order
+  indices stay fp32 hard values in forward; their gradients come from a
+  straight-through distance-softmax gather (temperature from
+  `config.temperature`, floored by `config.temperature_min`) plus linear
+  interpolation of the two pair slots through the sampled order bit. Forward
+  still applies exactly two distinct operations in the caller's order. This is
+  an implementation choice for the Q10 straight-through estimator, not a new
+  spec equation.
+- **Canonical collective width (2026-11-29, our call):** the input width is
+  fixed at construction from the wrapped module (`Conv1D.weight.shape[0]`,
+  `Linear.in_features`, embedding/norm width) and the Q1 statistic is RMS along
+  the actual input-feature axis (`RMS(W[j, :])` for HF `Conv1D`). The former
+  first-forward rebuild is gone for these modules, so a trained direction
+  readout `q` is never discarded. Only scalar-only modules (no feature axis to
+  infer from) still take the width from the first input; even there the
+  direction readout is copied forward instead of reset. Scalar/one-element
+  statistics are expanded explicitly and longer mismatches are tiled; the old
+  silent `stat.mean()` broadcast was removed.
 
 ## Not our calls
 

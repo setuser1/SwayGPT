@@ -6,22 +6,26 @@ state manager, pair/order selectors and two-operation transformer at
 construction (no neuron is permanently static), while tied parameters share a
 single group and therefore a single state. One collective input layer serves
 the whole module: a single ``B`` per token and batch row is shared by all of
-the module's parameters (``spec/decisions.md`` Q2).
+the module's parameters (``spec/decisions.md`` Q2). Its input width and Q1
+weight statistic are fixed at construction from the wrapped module, so the
+first forward cannot rebuild the layer and discard a trained direction readout.
 
 The original module is kept as a submodule with its parameters frozen. Each
 forward computes effective weights ``[batch, *shape]`` from the §2.7 state
 transition and passes them to ``torch.func.functional_call`` under ``vmap``
 over the batch dimension, so ``W_def`` is read but never overwritten -- not
-even temporarily. The input tensor's last dimension supplies the collective
-layer's input width; for sequence inputs the last token is the current token.
-Padded rows are masked out of both the collective bias and the state commit,
-and they are given a detached effective weight so they carry no gradient into
-the dynamic mechanisms.
+even temporarily. The input tensor's last dimension supplies the current-token
+features; for sequence inputs the last token is the current token. Those
+features are threaded into the two-operation transform so add/sub `c` is
+input-derived, and into the collective direction readout. Padded rows are
+masked out of both the collective bias and the state commit, and they are given
+a detached effective weight so they carry no gradient into the mechanisms.
 """
 
 from __future__ import annotations
 
 import inspect
+import math
 import re
 from typing import Any
 
@@ -51,6 +55,51 @@ class DynamicParameterModule(nn.Module):
             mechanism parameters live on this wrapper.
         config: shared ``DynamicConfig`` used by every composed mechanism.
     """
+
+    @staticmethod
+    def _is_conv1d(module: nn.Module) -> bool:
+        """HF ``Conv1D`` stores ``weight[input, output]``, unlike ``nn.Linear``."""
+        return "conv1d" in type(module).__name__.lower() or hasattr(module, "nf")
+
+    @staticmethod
+    def _infer_input_width(
+        module: nn.Module, named: dict[str, nn.Parameter]
+    ) -> int | None:
+        """Determine the module's input width at construction when possible.
+
+        Returns ``None`` only for modules whose parameters carry no feature
+        axis at all (scalar-only), where the width must come from the input.
+        """
+        if isinstance(module, nn.Linear):
+            return int(module.in_features)
+        if isinstance(module, nn.Embedding):
+            return int(module.embedding_dim)
+        if isinstance(module, nn.LayerNorm):
+            shape = module.normalized_shape
+            return math.prod((shape,) if isinstance(shape, int) else tuple(shape))
+        if isinstance(module, nn.GroupNorm):
+            return int(module.num_channels)
+        weight = named.get("weight")
+        if isinstance(weight, nn.Parameter) and weight.ndim >= 2:
+            if DynamicParameterModule._is_conv1d(module):
+                return int(weight.shape[0])
+            return int(weight.shape[-1])
+        for param in named.values():
+            if param.ndim > 0:
+                return int(param.shape[-1])
+        return None
+
+    @staticmethod
+    def _stat_axis(
+        module: nn.Module, name: str, param: nn.Parameter
+    ) -> tuple[int, ...]:
+        """Axis set to reduce from a parameter to per-input-neuron statistics."""
+        if param.ndim == 0:
+            return ()
+        if DynamicParameterModule._is_conv1d(module) and name == "weight":
+            # Conv1D.weight[input, output]: w_j = RMS(W[j, :]).
+            return (1,)
+        return tuple(range(param.ndim - 1))
 
     def __init__(self, module: nn.Module, config: DynamicConfig) -> None:
         super().__init__()
@@ -135,12 +184,28 @@ class DynamicParameterModule(nn.Module):
             }
         )
 
-        # Q1 statistic of the first group seeds the collective layer. The
-        # input width is only known at forward time; _ensure_collective
-        # rebuilds it once if the first token has a different last dimension.
-        primary = self._default[self._group_names[0]]
-        width = primary.shape[-1] if primary.ndim > 0 else 1
-        self.collective = CollectiveInputLayer(config, width, self._weight_stat(primary, width))
+        # Q1 statistic of the parameter whose neuron axis matches the module's
+        # input width seeds the collective layer. Determining that width here
+        # (Conv1D.weight.shape[0], Linear.in_features, embedding/norm width)
+        # means the trained direction readout is never rebuilt on first forward.
+        width_hint = self._infer_input_width(module, named)
+        self._width_from_module = width_hint is not None
+        width = width_hint if width_hint is not None else 1
+        primary, primary_stat = None, None
+        for name in self._group_names:
+            param = named[name]
+            stat = self._weight_stat(
+                param, width, self._stat_axis(module, name, param)
+            )
+            if stat.numel() == width:
+                primary, primary_stat = name, stat
+                break
+        if primary is None:
+            primary = self._group_names[0]
+            primary_stat = self._weight_stat(
+                named[primary], width, self._stat_axis(module, primary, named[primary])
+            )
+        self.collective = CollectiveInputLayer(config, width, primary_stat)
 
     # ------------------------------------------------------------------
     # Public inspection helpers
@@ -188,30 +253,54 @@ class DynamicParameterModule(nn.Module):
     # Construction helpers
     # ------------------------------------------------------------------
     @staticmethod
-    def _weight_stat(default: torch.Tensor, width: int) -> torch.Tensor:
-        """RMS over all but the last dimension (decisions.md Q1).
+    def _weight_stat(
+        default: torch.Tensor, width: int, axis: tuple[int, ...] | None = None
+    ) -> torch.Tensor:
+        """Per-input-neuron RMS of ``default`` (decisions.md Q1).
 
-        When the parameter's width does not match the module's input width
-        (e.g. a bias standing next to a weight matrix), a scalar RMS is
-        broadcast to ``width``. This is plumbing for the module-level
-        collective bias, not a change to the offset distribution.
+        ``axis`` names the dimensions reduced away. For HF ``Conv1D`` weights
+        this is ``(1,)`` so each input row keeps its own ``RMS(W[j, :])``; the
+        old ``stat.mean()`` broadcast collapsed every neuron to one scalar and
+        is deliberately gone. Genuinely scalar parameters are explicitly
+        expanded, and other mismatches are tiled, never silently averaged.
         """
         w = default.detach().to(dtype=torch.float32)
         if w.ndim == 0:
-            return w.reshape(1).expand(int(width))
-        stat = torch.sqrt(w.pow(2).mean(dim=tuple(range(w.ndim - 1))))
+            return w.reshape(1).expand(int(width)).contiguous()
+        reduce = tuple(range(w.ndim - 1)) if axis is None else axis
+        stat = w if not reduce else torch.sqrt(w.pow(2).mean(dim=reduce))
+        stat = stat.detach().to(dtype=torch.float32).reshape(-1)
         if stat.numel() == width:
             return stat.contiguous()
-        return stat.mean().reshape(1).expand(width)
+        if stat.numel() == 1:
+            return stat.expand(width).contiguous()
+        if width % stat.numel() == 0:
+            return stat.repeat(width // stat.numel()).contiguous()
+        raise ValueError(
+            f"weight statistic has {stat.numel()} neurons, cannot form width {width}"
+        )
 
     def _ensure_collective(self, width: int, device: torch.device) -> None:
         width = int(width)
         if self.collective.input_width == width:
+            if self.collective.weight_stat.device != device:
+                self.collective = self.collective.to(device=device)
             return
+        if self._width_from_module:
+            raise ValueError(
+                f"input width {width} differs from the module's canonical "
+                f"width {self.collective.input_width}"
+            )
+        # Scalar-only modules have no inferable width; the first input fixes
+        # it. Preserve any already-trained q rather than discarding it.
+        old_q = self.collective.direction_selector.q.detach().clone()
         primary = self._default[self._group_names[0]].to(device=device)
-        self.collective = CollectiveInputLayer(
+        rebuilt = CollectiveInputLayer(
             self.config, width, self._weight_stat(primary, width)
         ).to(device=device)
+        with torch.no_grad():
+            rebuilt.direction_selector.q.copy_(old_q)
+        self.collective = rebuilt
 
     # ------------------------------------------------------------------
     # Input plumbing
@@ -389,15 +478,23 @@ class DynamicParameterModule(nn.Module):
             pair = self.pair_selectors[key]()
             order = self.order_selectors[key](batch)
             transformer = self.transformers[key]
+
+            def transform(e: torch.Tensor) -> torch.Tensor:
+                # Single-argument closure is the state module's supported
+                # convention for carrying extra inputs into the transform.
+                return transformer.apply(
+                    e, pair, order, transformer.operation_c, x=signal
+                )
+
             z = manager.transition(
                 default,
                 manager.S,
                 manager.B_prev,
                 B,
-                transformer.apply,
-                pair,
-                order,
-                transformer.operation_c,
+                transform,
+                None,
+                None,
+                None,
                 mask=rows,
             )
             valid = (rows > 0).reshape((batch,) + (1,) * len(manager.shape))

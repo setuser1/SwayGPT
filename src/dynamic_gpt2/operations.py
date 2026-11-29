@@ -1,19 +1,31 @@
 """Operation selectors and two-operation transformer with safeguards (§2.6).
 
-``apply(e, pair, order, c)`` composes exactly two operations on the effective
-weight ``e`` and returns the transformed weight ``z`` used for one activation.
-Neurons are the flattened elements of ``shape``; ``pair`` holds two *distinct*
-operation indices per neuron and ``order`` tells which of the two runs first.
-The order is supplied by the caller (Task 6 resamples it per activation); this
-module never fixes or permutes it on its own.
+``apply(e, pair, order, c, x=None)`` composes exactly two operations on the
+effective weight ``e`` and returns the transformed weight ``z`` used for one
+activation. Neurons are the flattened elements of ``shape``; ``pair`` holds two
+*distinct* operation indices per neuron and ``order`` tells which of the two
+runs first. The order is supplied by the caller (Task 6 resamples it per
+activation); this module never fixes or permutes it on its own.
 
 Operation indices, in the order of the spec table:
 
-    0 add: ``w + c``
-    1 sub: ``w - c``
-    2 mul: ``w * c``
+    0 add: ``w + c`` with ``c = tanh(x_j) * s_j`` (learned scale ``s_j``)
+    1 sub: ``w - c`` with the same input-derived ``c`` source
+    2 mul: ``w * c`` with ``c = softplus(m_j)`` (strictly positive, bounded)
     3 inv: ``sign(w) / (|w| + inverse_eps)``
     4 sqrt: ``sign(w) * sqrt(|w|)``
+
+``x`` is the current-token feature vector. When the caller omits it (standalone
+tests and the direct ``state.transition`` convention), ``e`` is used as the
+feature proxy; ``DynamicParameterModule`` always supplies the real current-token
+features. Feature elements are aligned to flattened neurons by cycling the
+last feature dimension with ``j % D`` (a recorded our call in decisions.md).
+
+Selector gradients: the selectors emit hard integer-valued fp32 indices with a
+straight-through soft path. The indices are kept in fp32 here and a second
+straight-through gather routes ``z`` gradients back through the discrete pair
+and order selections instead of truncating them with ``.long()``. The forward
+pass is still exactly two operations in the selected order.
 
 Documented deviations from the ideal math (spec §2.6 / §8):
 
@@ -23,10 +35,10 @@ Documented deviations from the ideal math (spec §2.6 / §8):
 - Square root replaces the exact ``sqrt(w)`` (undefined in the reals for
   ``w < 0``) with ``sign(w) * sqrt(|w|)``, which stays real and preserves sign.
 - ``c`` parameters are separate learned tensors, never the frozen default
-  weights; ``inv`` and ``sqrt`` do not consume ``c``. They are initialized to
-  identity values (0 for add/sub, 1 for mul) so a freshly built transformer
-  starts at the identity transform. Initialization is deterministic, so
-  ``apply`` consumes no RNG and is reproducible for any config seed.
+  weights; ``inv`` and ``sqrt`` do not consume ``c``. Scales start at identity
+  values (0 for add/sub, the inverse-softplus of 1 for mul), so a freshly built
+  transformer starts at the identity transform. Initialization is
+  deterministic, so ``apply`` consumes no RNG and is reproducible for any seed.
 
 All arithmetic is fp32 and out-of-place. The result is clamped to
 ``[-config.weight_clamp, config.weight_clamp]``.
@@ -86,6 +98,68 @@ def _gumbel_noise(
         shape, generator=generator, dtype=torch.float32, device="cpu"
     ).clamp(min=1e-6, max=1.0 - 1e-6)
     return -torch.log(-torch.log(u))
+
+
+def _soft_select(
+    candidates: torch.Tensor, index: torch.Tensor, temperature: float
+) -> torch.Tensor:
+    """Gather by a hard index in forward; route gradients through a soft path.
+
+    ``candidates`` is ``[num_choices, *batch, n]`` and ``index`` is
+    ``[*batch, n]`` with hard (integer-valued) fp32 entries. The forward result
+    is the exact hard selection. In backward, a distance-based softmax over the
+    choices supplies a straight-through estimator for the discrete index, so
+    gradients reach the selector logits instead of being cut by ``.long()``.
+    """
+    idx = index.to(dtype=torch.float32)
+    hard = torch.nn.functional.one_hot(
+        idx.round().long(), candidates.shape[0]
+    ).to(dtype=torch.float32).movedim(-1, 0)
+    soft = torch.softmax(
+        -(
+            idx.unsqueeze(0)
+            - torch.arange(
+                candidates.shape[0], dtype=torch.float32, device=idx.device
+            ).reshape((-1,) + (1,) * idx.ndim)
+        ).abs()
+        / temperature,
+        dim=0,
+    )
+    weights = hard + (soft - soft.detach())
+    return (weights * candidates).sum(dim=0)
+
+
+def _feature_flat(
+    features: torch.Tensor,
+    batch_shape: tuple[int, ...],
+    numel: int,
+    device: torch.device,
+) -> torch.Tensor:
+    """Align current-token features to ``[*batch, numel]`` neurons.
+
+    Feature elements are cycled with ``j % D`` when the feature width differs
+    from the parameter's neuron count. This keeps the mapping deterministic and
+    input-derived for every parameter shape without adding unspec'd projections.
+    """
+    f = torch.as_tensor(features).to(dtype=torch.float32, device=device)
+    if not batch_shape:
+        f = f.reshape(1, -1)
+    elif f.ndim == 1:
+        f = f.reshape((1,) * len(batch_shape) + (f.shape[0],)).expand(
+            *batch_shape, f.shape[0]
+        )
+    elif f.ndim > len(batch_shape) and tuple(f.shape[: len(batch_shape)]) == batch_shape:
+        f = f.reshape(*batch_shape, -1)
+    else:
+        raise ValueError(
+            f"features must have leading batch shape {batch_shape}, "
+            f"got {tuple(f.shape)}"
+        )
+    width = int(f.shape[-1])
+    if width <= 0:
+        raise ValueError("features must have at least one value")
+    index = torch.arange(numel, device=device) % width
+    return f.gather(-1, index.expand(*batch_shape, numel))
 
 
 class OperationPairSelector(nn.Module):
@@ -183,15 +257,18 @@ class DynamicWeightTransformer(nn.Module):
     """Compose two caller-selected operations per neuron, fp32 and stateless.
 
     Args:
-        config: supplies ``weight_clamp`` and ``inverse_eps``.
+        config: supplies ``weight_clamp``, ``inverse_eps`` and the straight-
+            through temperature used by the discrete-index gather.
         shape: shape of one parameter tensor; its elements are the neurons.
             An integer is treated as a one-dimensional shape.
 
     ``operation_c`` is an ``nn.ParameterDict`` with one fp32 Parameter of
-    ``shape`` per operation. ``apply`` accepts ``c`` either as that dict (or
-    any mapping with the five names) or as a tensor with leading dimension 5
-    and the same trailing shape; values may optionally carry batch dimensions
-    prefixed before ``shape``.
+    ``shape`` per operation. For add/sub the parameter is the learned scale
+    ``s_j`` in ``c = tanh(x_j) * s_j``; for mul it is the raw value whose
+    softplus is the strictly positive multiplier. ``inv``/``sqrt`` keep unused
+    identity placeholders. ``apply`` accepts ``c`` either as that dict (or any
+    mapping with the five names) or as a tensor with leading dimension 5 and the
+    same trailing shape, with optional batch dimensions before ``shape``.
     """
 
     def __init__(self, config: DynamicConfig, shape: int | Sequence[int]):
@@ -202,58 +279,72 @@ class DynamicWeightTransformer(nn.Module):
 
         self.weight_clamp = float(config.weight_clamp)
         self.inverse_eps = float(config.inverse_eps)
+        self.select_temperature, _ = _sampling_temperature(config)
         if not math.isfinite(self.weight_clamp) or self.weight_clamp <= 0.0:
             raise ValueError("config.weight_clamp must be finite and > 0")
         if not math.isfinite(self.inverse_eps) or self.inverse_eps <= 0.0:
             raise ValueError("config.inverse_eps must be finite and > 0")
 
-        # Identity-at-init: add/sub shift by zero, mul scales by one, and the
-        # two safeguarded ops ignore c. Parameters are separate from W_def.
+        # Identity-at-init: add/sub scales are zero (so c = 0 for any x), the
+        # mul raw value is inverse-softplus(1), and the two safeguarded ops
+        # ignore c. All are separate from W_def.
         self.operation_c = nn.ParameterDict(
             {
                 "add": nn.Parameter(torch.zeros(self.shape, dtype=torch.float32)),
                 "sub": nn.Parameter(torch.zeros(self.shape, dtype=torch.float32)),
-                "mul": nn.Parameter(torch.ones(self.shape, dtype=torch.float32)),
+                "mul": nn.Parameter(
+                    torch.full(
+                        self.shape,
+                        math.log(math.expm1(1.0)),
+                        dtype=torch.float32,
+                    )
+                ),
                 "inv": nn.Parameter(torch.zeros(self.shape, dtype=torch.float32)),
                 "sqrt": nn.Parameter(torch.zeros(self.shape, dtype=torch.float32)),
             }
         )
 
     def _transform_once(
-        self, w: torch.Tensor, op_index: torch.Tensor, c: torch.Tensor
+        self, w: torch.Tensor, op_index: torch.Tensor, c_stack: torch.Tensor
     ) -> torch.Tensor:
-        """Apply the selected operation elementwise; shapes are ``[*batch, n]``.
+        """Apply one selected operation elementwise; shapes are ``[*batch, n]``.
 
-        The five formulas are evaluated together for vectorization and only the
-        branch selected by ``op_index`` is returned; ``inv``/``sqrt`` ignore
+        All five formulas are evaluated for vectorization and the straight-
+        through gather selects exactly one in forward. ``inv``/``sqrt`` ignore
         ``c``. This helper is invoked exactly twice by ``apply``.
         """
         eps = self.inverse_eps
-        candidates = (
-            w + c,  # add
-            w - c,  # sub
-            w * c,  # mul
-            torch.sign(w) / (w.abs() + eps),  # inv: documented epsilon floor
-            # sqrt: forward is exactly sign(w)*sqrt(|w|) for every w (0 -> 0).
-            # The sentinel replaces only the input to sqrt at w == 0, where
-            # sign(0)=0 zeroes the result either way; it keeps sqrt'(0)*0 from
-            # producing 0/0=NaN in w.grad (also through unselected branches).
-            torch.sign(w)
-            * torch.sqrt(torch.where(w == 0, torch.ones_like(w), w).abs()),
+        add_c, sub_c, mul_c = c_stack[0], c_stack[1], c_stack[2]
+        candidates = torch.stack(
+            (
+                w + add_c,  # add: c = tanh(x_j) * s_j
+                w - sub_c,  # sub: same input-derived c source
+                w * mul_c,  # mul: c = softplus(raw), strictly positive
+                torch.sign(w) / (w.abs() + eps),  # documented epsilon floor
+                # sqrt: forward is exactly sign(w)*sqrt(|w|) for every w (0 -> 0).
+                # The sentinel replaces only the input to sqrt at w == 0, where
+                # sign(0)=0 zeroes the result either way; it keeps sqrt'(0)*0
+                # from producing 0/0=NaN in w.grad (also through unused branches).
+                torch.sign(w)
+                * torch.sqrt(torch.where(w == 0, torch.ones_like(w), w).abs()),
+            ),
+            dim=0,
         )
-        out = candidates[0]
-        for index in range(1, _NUM_OPS):
-            out = torch.where(op_index == index, candidates[index], out)
-        return out
+        return _soft_select(candidates, op_index, self.select_temperature)
 
-    def _gather_c(
+    def _c_stack(
         self,
-        op_index: torch.Tensor,
         c: Mapping[str, torch.Tensor] | torch.Tensor,
         batch_shape: tuple[int, ...],
         device: torch.device,
+        features: torch.Tensor,
     ) -> torch.Tensor:
-        """Return the per-neuron ``c`` for ``op_index``, shaped ``[*batch, n]``."""
+        """Return all five operation parameters, shaped ``[5, *batch, n]``.
+
+        The add/sub entries are learned scales multiplied by ``tanh(x_j)``;
+        the mul entry is passed through softplus. Tensor inputs use the same
+        interpretation so tests and checkpoints see a single convention.
+        """
         if isinstance(c, (Mapping, nn.ParameterDict)):
             missing = set(OP_NAMES) - set(c)
             if missing:
@@ -287,15 +378,25 @@ class DynamicWeightTransformer(nn.Module):
             )
 
         stacked = stacked.reshape(_NUM_OPS, *batch_shape, self.numel)
-        # Gather along the operation axis; index [*batch, n] becomes [1, *batch, n].
-        index = op_index.unsqueeze(0).long()
-        return torch.gather(stacked, 0, index).squeeze(0)
+        tanh_x = torch.tanh(
+            _feature_flat(features, batch_shape, self.numel, device)
+        )
+        return torch.stack(
+            (
+                stacked[0] * tanh_x,  # add/sub: input-derived c
+                stacked[1] * tanh_x,
+                torch.nn.functional.softplus(stacked[2]),  # mul: bounded > 0
+                stacked[3],
+                stacked[4],
+            ),
+            dim=0,
+        )
 
     def _normalize_pair(
         self, pair: Any, batch_shape: tuple[int, ...], device: torch.device
     ) -> torch.Tensor:
-        """Validate and reshape pair indices to ``[*batch, n, 2]``."""
-        p = torch.as_tensor(pair, device=device)
+        """Validate and reshape pair indices (fp32, hard-valued) to ``[*batch, n, 2]``."""
+        p = torch.as_tensor(pair, device=device).to(dtype=torch.float32)
         if p.ndim == 0 or p.shape[-1] != 2:
             raise ValueError("pair must have last dimension of size 2")
         expected = 2 * self.numel
@@ -305,8 +406,8 @@ class DynamicWeightTransformer(nn.Module):
             p = p.reshape(self.numel, 2)
         else:
             raise ValueError(f"pair has {p.numel()} elements, expected {expected}")
-        p = p.long()
-        if not bool(((p >= 0) & (p < _NUM_OPS)).all()):
+        rounded = p.round()
+        if not bool(((rounded >= 0) & (rounded < _NUM_OPS)).all()):
             raise ValueError("operation index in pair must lie in [0, 5)")
         if batch_shape:
             p = p.expand(*batch_shape, self.numel, 2)
@@ -315,8 +416,8 @@ class DynamicWeightTransformer(nn.Module):
     def _normalize_order(
         self, order: Any, batch_shape: tuple[int, ...], device: torch.device
     ) -> torch.Tensor:
-        """Validate and reshape order indices to ``[*batch, n, 2]``."""
-        o = torch.as_tensor(order, device=device)
+        """Validate and reshape order indices (fp32, hard-valued) to ``[*batch, n, 2]``."""
+        o = torch.as_tensor(order, device=device).to(dtype=torch.float32)
         if o.ndim == 0 or o.shape[-1] != 2:
             raise ValueError("order must have last dimension of size 2")
         expected = 2 * self.numel
@@ -331,10 +432,10 @@ class DynamicWeightTransformer(nn.Module):
                 f"order has {o.numel()} elements, expected "
                 f"{expected * math.prod(batch_shape)}"
             )
-        o = o.long()
         if batch_shape and o.ndim == 2:
             o = o.expand(*batch_shape, self.numel, 2)
-        if not bool(((o == 0) | (o == 1)).all()):
+        rounded = o.round()
+        if not bool(((rounded == 0) | (rounded == 1)).all()):
             raise ValueError("order index must be 0 or 1")
         return o
 
@@ -344,13 +445,15 @@ class DynamicWeightTransformer(nn.Module):
         pair: Any,
         order: Any,
         c: Mapping[str, torch.Tensor] | torch.Tensor,
+        x: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Return ``z`` = two operations on ``e`` in the caller's order.
 
         ``e`` has shape ``[*batch, *shape]`` (or just ``*shape``). ``pair`` and
         ``order`` follow the Task 6 layouts ``[n, 2]`` / ``[batch, n, 2]`` and
-        may be broadcast across the batch. The result has the same shape as
-        ``e`` and is clamped to ``[-weight_clamp, weight_clamp]``.
+        may be broadcast across the batch. ``x`` supplies current-token
+        features; when omitted, ``e`` is used as the feature proxy. The result
+        has the same shape as ``e`` and is clamped to the configured range.
         """
         e32 = torch.as_tensor(e).to(dtype=torch.float32)
         n = self.numel
@@ -369,13 +472,21 @@ class DynamicWeightTransformer(nn.Module):
         flat = e32.reshape(*batch_shape, n)
         pair_idx = self._normalize_pair(pair, batch_shape, e32.device)
         order_idx = self._normalize_order(order, batch_shape, e32.device)
+        features = e32 if x is None else torch.as_tensor(x).to(
+            dtype=torch.float32, device=e32.device
+        )
+        c_stack = self._c_stack(c, batch_shape, e32.device, features)
 
-        for slot in (0, 1):
-            op_index = torch.gather(
-                pair_idx, 2, order_idx[..., slot : slot + 1]
-            ).squeeze(-1)
-            c_slot = self._gather_c(op_index, c, batch_shape, e32.device)
-            flat = self._transform_once(flat, op_index, c_slot)
+        slot0, slot1 = pair_idx[..., 0], pair_idx[..., 1]
+        # The selector emits a two-column permutation: column 0 names the pair
+        # slot that runs first. Hard values make the interpolations exact
+        # integers in forward; in backward they carry the straight-through
+        # gradient to both selectors instead of being truncated.
+        first_slot = order_idx[..., 0]
+        first = slot0 * (1.0 - first_slot) + slot1 * first_slot
+        flat = self._transform_once(flat, first, c_stack)
+        second = slot1 * (1.0 - first_slot) + slot0 * first_slot
+        flat = self._transform_once(flat, second, c_stack)
 
         z = flat.clamp(-self.weight_clamp, self.weight_clamp)
         return z.reshape(*batch_shape, *self.shape)

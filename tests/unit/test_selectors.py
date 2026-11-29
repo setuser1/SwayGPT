@@ -17,6 +17,7 @@ from dynamic_gpt2.operations import (
     OperationOrderSelector,
     OperationPairSelector,
 )
+from dynamic_gpt2.state import DynamicNeuronStateManager
 
 
 def test_pairs_are_the_ten_unordered_distinct_op_pairs():
@@ -203,11 +204,51 @@ def test_selector_outputs_are_accepted_by_the_transformer():
     order = OperationOrderSelector(config, shape).forward(3)
 
     z = transformer.apply(
-        torch.randn(3, *shape), pair, order, transformer.operation_c
+        torch.randn(3, *shape), pair, order, transformer.operation_c,
+        x=torch.randn(3, 2),
     )
 
     assert z.shape == (3, *shape)
     assert torch.isfinite(z).all()
+
+
+def test_transition_routes_gradients_to_both_selector_logits():
+    """The hard indices must not sever the straight-through graph (finding 1)."""
+    config = DynamicConfig(seed=23)
+    shape = (2,)
+    transformer = DynamicWeightTransformer(config, shape)
+    pair_selector = OperationPairSelector(config, shape)
+    order_selector = OperationOrderSelector(config, shape)
+    manager = DynamicNeuronStateManager(config, shape)
+    default = torch.tensor([1.0, -2.0])
+    manager.reset(default, batch=1)
+    pair = pair_selector()
+    order = order_selector(1)
+    x = torch.tensor([[0.5, -0.5]])
+
+    def transform(e):
+        return transformer.apply(
+            e, pair, order, transformer.operation_c, x=x
+        )
+
+    z = manager.transition(
+        default,
+        manager.S,
+        manager.B_prev,
+        torch.zeros(1, 1),
+        transform,
+        None,
+        None,
+        None,
+    )
+    z.sum().backward()
+
+    assert pair_selector.logits.grad is not None
+    assert torch.isfinite(pair_selector.logits.grad).all()
+    assert pair_selector.logits.grad.abs().sum() > 0
+    assert order_selector.logits.grad is not None
+    assert torch.isfinite(order_selector.logits.grad).all()
+    assert order_selector.logits.grad.abs().sum() > 0
 
 
 @pytest.mark.parametrize("shape", [0, (2, 0)])
