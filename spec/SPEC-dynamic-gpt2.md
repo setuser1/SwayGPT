@@ -372,8 +372,8 @@ src/dynamic_gpt2/
     weight_range.py            checkpoint reinitialization helper
 tests/unit/                    mechanism unit tests (python3 -m pytest -q)
 scripts/build_uniform_gpt2.py  one-time checkpoint bootstrap
-experiments/ablate.py          §10 ablation matrix runner (CLI)
-experiments/smoke_full_generation.py  out-of-band 128-step full-checkpoint smoke
+evaluation/ablate.py          §10 ablation matrix runner (CLI)
+evaluation/smoke_full_generation.py  out-of-band 128-step full-checkpoint smoke
 pyproject.toml                 dependencies and console-script entry points
 ```
 
@@ -396,7 +396,7 @@ dynamic-gpt2-smoke --max-steps 128 --time-budget 560 --device cpu
 ```
 
 From an uninstalled checkout the same CLIs run as modules with
-`PYTHONPATH=src python3 -m experiments.ablate ...` (and
+`PYTHONPATH=src python3 -m evaluation.ablate ...` (and
 `PYTHONPATH=src python3 scripts/build_uniform_gpt2.py`); see the README.
 
 ---

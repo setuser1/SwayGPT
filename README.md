@@ -69,7 +69,7 @@ a documented waiver.
 Console scripts are installed by `pip install -e .`:
 
 ```bash
-dynamic-gpt2-ablate --tiny --steps 2 --seed 0 --out experiments/results
+dynamic-gpt2-ablate --tiny --steps 2 --seed 0 --out evaluation/results
 dynamic-gpt2-ablate --steps 2 --seed 0 --batch 2 --seq 4 --lr 1e-3
 dynamic-gpt2-smoke --max-steps 128 --time-budget 560 --device mps
 dynamic-gpt2-build-checkpoint
@@ -81,12 +81,12 @@ From an uninstalled checkout, the same entry points run as modules. The
 is used:
 
 ```bash
-PYTHONPATH=src python3 -m experiments.ablate --tiny --steps 2 --seed 0
-PYTHONPATH=src python3 -m experiments.smoke_full_generation --max-steps 128
+PYTHONPATH=src python3 -m evaluation.ablate --tiny --steps 2 --seed 0
+PYTHONPATH=src python3 -m evaluation.smoke_full_generation --max-steps 128
 PYTHONPATH=src python3 scripts/build_uniform_gpt2.py
 ```
 
-Ablation JSON is written to `experiments/results/ablation-seed<N>.json`
+Ablation JSON is written to `evaluation/results/ablation-seed<N>.json`
 (generated results and `*.log` files are git-ignored).
 
 ## Repository map
@@ -97,6 +97,6 @@ Ablation JSON is written to `experiments/results/ablation-seed<N>.json`
   model, trainer, weight-range helper.
 - `tests/unit/` — mechanism unit tests (`python3 -m pytest -q`).
 - `scripts/build_uniform_gpt2.py` — one-time checkpoint builder.
-- `experiments/ablate.py`, `experiments/smoke_full_generation.py` — CLIs above.
+- `evaluation/ablate.py`, `evaluation/smoke_full_generation.py` — CLIs above.
 - `docs/superpowers/plans/2026-11-29-dynamic-gpt2.md` — execution plan
   (Tasks 0–10 complete).

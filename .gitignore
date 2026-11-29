@@ -5,7 +5,7 @@ __pycache__/
 .coverage
 
 # Generated evaluation/smoke artifacts (never source files)
-experiments/results/*.json
+evaluation/results/*.json
 *.log
 
 # Local build artifacts from `pip install -e .` / wheel builds

@@ -64,7 +64,7 @@ src/dynamic_gpt2/modules.py               DynamicParameterModule (wraps one nn.M
 src/dynamic_gpt2/model.py                 DynamicGPT2Model
 tests/unit/test_*.py                      one file per module above
 configs/v1.yaml                           default config
-experiments/ablate.py                     §10 matrix runner (Task 10)
+evaluation/ablate.py                     §10 matrix runner (Task 10)
 ```
 
 ---
@@ -183,13 +183,13 @@ experiments/ablate.py                     §10 matrix runner (Task 10)
 
 ### Task 10: Training harness and ablation runner
 
-**Files:** Create `experiments/ablate.py`, `src/dynamic_gpt2/training.py`; Test `tests/unit/test_training.py`.
+**Files:** Create `evaluation/ablate.py`, `src/dynamic_gpt2/training.py`; Test `tests/unit/test_training.py`.
 
 **Interfaces:** `Stage0Trainer(model, config)` with `step(batch)` computing `L_LM + β·H(p) + κ·mean(z²)+η·drift`; `ablate.py` toggles: collective-only, adaptive-only, both, random vs hybrid direction, retention on/off, reverse-bias on/off, fixed vs random order.
 
 - [x] **Step 1:** Tests: loss finite on a tiny batch; KL optional off by default; each ablation flag changes exactly one mechanism; logging counters present.
 - [x] **Step 2:** Run → FAIL.
-- [x] **Step 3:** Implement trainer + ablation config matrix; write metrics to `experiments/results/` with seed and config.
+- [x] **Step 3:** Implement trainer + ablation config matrix; write metrics to `evaluation/results/` with seed and config.
 - [x] **Step 4:** PASS; commit.
 
 ---

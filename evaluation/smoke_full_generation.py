@@ -13,7 +13,7 @@ Usage (installed package)::
 
 Usage (uninstalled checkout; no in-file sys.path bootstrap is needed)::
 
-    PYTHONPATH=src python3 -m experiments.smoke_full_generation \
+    PYTHONPATH=src python3 -m evaluation.smoke_full_generation \
         --max-steps 128 --time-budget 560 --device cpu
 """
 

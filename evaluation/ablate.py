@@ -5,16 +5,16 @@ field: collective layer, adaptive neurons, direction policy, retention,
 reverse-bias handling, or operation order.  Conditions are applied to freshly
 built models so patches never stack, and each condition is trained with the
 same seed, data and schedule.  A JSON record (seed + full config + per-step
-§8 counters + checksum proof) is written to ``experiments/results/``.
+§8 counters + checksum proof) is written to ``evaluation/results/``.
 
 Usage (installed package)::
 
     dynamic-gpt2-ablate --tiny --steps 2 --seed 0
-    dynamic-gpt2-ablate --steps 2 --seed 0 --out experiments/results
+    dynamic-gpt2-ablate --steps 2 --seed 0 --out evaluation/results
 
 Usage (uninstalled checkout; no in-file sys.path bootstrap is needed)::
 
-    PYTHONPATH=src python3 -m experiments.ablate --tiny --steps 2 --seed 0
+    PYTHONPATH=src python3 -m evaluation.ablate --tiny --steps 2 --seed 0
 """
 
 from __future__ import annotations
@@ -40,7 +40,7 @@ from dynamic_gpt2.training import (
 )
 
 REPO = Path(__file__).resolve().parents[1]
-DEFAULT_RESULTS = REPO / "experiments" / "results"
+DEFAULT_RESULTS = REPO / "evaluation" / "results"
 
 
 @dataclass(frozen=True)

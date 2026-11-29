@@ -4,7 +4,7 @@ The trainer computes ``L_LM + beta*H(p) + kappa*mean(z^2) + eta*drift`` while
 keeping the frozen checkpoint byte-identical, truncating per-token grad graphs
 between batches, and recording the §8 logging counters.  The ablation runner
 toggles exactly one mechanism per condition and writes seed/config-tagged JSON
-into ``experiments/results/``.
+into ``evaluation/results/``.
 """
 
 from __future__ import annotations
@@ -23,7 +23,7 @@ from dynamic_gpt2.model import DynamicGPT2Model
 from dynamic_gpt2.weight_range import parameter_checksum
 
 REPO = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(REPO / "experiments"))
+sys.path.insert(0, str(REPO / "evaluation"))
 
 
 # ---------------------------------------------------------------------------
