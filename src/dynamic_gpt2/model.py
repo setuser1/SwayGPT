@@ -32,6 +32,7 @@ from transformers.activations import ACT2FN
 
 from .config import DynamicConfig
 from .modules import DynamicParameterModule
+from .state import DynamicNeuronStateManager
 from .weight_range import parameter_checksum
 
 DEFAULT_CHECKPOINT = "models/gpt2-uniform20"
@@ -173,6 +174,9 @@ class DynamicGPT2Model(nn.Module):
         for param in self.base.parameters():
             param.requires_grad_(False)
         self.base.eval()
+        # §2.1: record the frozen parameter checksum once at load time and
+        # assert it after every generation/training step.
+        self._baseline_checksum = self.parameter_checksum()
         self._sample_generator = torch.Generator(device="cpu").manual_seed(
             int(config.seed)
         )
@@ -261,15 +265,39 @@ class DynamicGPT2Model(nn.Module):
         ``state_dict()``, so a checkpoint saved with deduplicated keys would
         otherwise report the wrapper aliases as missing. First present alias
         wins; full (non-deduplicated) checkpoints load unchanged.
+
+        Two transient entries are reconciled rather than restored: batch-shaped
+        ``S``/``B_prev`` state buffers (non-persistent, rebuilt per forward) and
+        a stale ``collective.weight_stat`` whose width changed when a wrapper
+        rebuilt its collective layer on first forward. Learned mechanism
+        parameters are never skipped.
         """
         expanded = type(state_dict)(state_dict)
         if hasattr(state_dict, "_metadata"):
             expanded._metadata = dict(state_dict._metadata)
+
+        legacy_state = {
+            f"{name}.{buffer}"
+            for name, module in self.named_modules()
+            if isinstance(module, DynamicNeuronStateManager)
+            for buffer in ("S", "B_prev")
+        }
+        buffers = dict(self.named_buffers())
+        for key in list(expanded):
+            if key in legacy_state:
+                del expanded[key]  # runtime state: rebuilt from W_def on forward
+            elif key.endswith(".collective.weight_stat"):
+                target = buffers.get(key)
+                if target is not None and tuple(target.shape) != tuple(
+                    expanded[key].shape
+                ):
+                    expanded[key] = target.detach().clone()
+
         for names in self._full_storage_aliases().values():
-            present = [name for name in names if name in state_dict]
+            present = [name for name in names if name in expanded]
             if not present:
                 continue
-            value = state_dict[present[0]]
+            value = expanded[present[0]]
             for name in names:
                 expanded.setdefault(name, value)
         return super().load_state_dict(expanded, strict=strict, assign=assign)
@@ -294,9 +322,23 @@ class DynamicGPT2Model(nn.Module):
             )
         return modules
 
+    @property
+    def baseline_checksum(self) -> str:
+        """Frozen parameter checksum recorded at construction (§2.1)."""
+        return self._baseline_checksum
+
     def parameter_checksum(self) -> str:
         """Checksum of the frozen original parameters (never modified)."""
         return parameter_checksum(self.base)
+
+    def _assert_frozen_checksum(self) -> None:
+        """Raise if any frozen parameter changed since construction (§2.1)."""
+        current = self.parameter_checksum()
+        if current != self._baseline_checksum:
+            raise RuntimeError(
+                "frozen parameter checksum changed: "
+                f"expected {self._baseline_checksum}, got {current}"
+            )
 
     def effective_head_weight(self) -> torch.Tensor:
         """The one dynamic effective weight shared by embedding and head."""
@@ -523,9 +565,13 @@ class DynamicGPT2Model(nn.Module):
                 use_cache=True,
             )
             cache = out.past_key_values
-        if not generated:
-            return input_ids
-        return torch.cat([input_ids] + generated, dim=-1)
+        result = (
+            torch.cat([input_ids] + generated, dim=-1)
+            if generated
+            else input_ids
+        )
+        self._assert_frozen_checksum()
+        return result
 
 
 __all__ = ["DynamicGPT2Model", "DynamicLMOutput"]

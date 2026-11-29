@@ -40,6 +40,7 @@ except ImportError:  # pragma: no cover - environment dependent
 from .collective import CollectiveInputLayer, GlobalBiasDirectionSelector
 from .config import DynamicConfig
 from .operations import OperationOrderSelector, OperationPairSelector
+from .weight_range import parameter_checksum
 
 DEFAULT_LR = 1e-3
 DEFAULT_KAPPA = 1e-4
@@ -81,6 +82,18 @@ def set_seed(seed: int) -> None:
     torch.manual_seed(value)
     if torch.cuda.is_available():  # pragma: no cover - CPU test environment
         torch.cuda.manual_seed_all(value)
+
+
+def _frozen_checksum(model: Any) -> str:
+    """Read a model's frozen-parameter checksum (§2.1).
+
+    :class:`~dynamic_gpt2.model.DynamicGPT2Model` exposes the checksum of its
+    frozen base directly; the fallback supports other checkpointed wrappers.
+    """
+    checksum = getattr(model, "parameter_checksum", None)
+    if callable(checksum):
+        return checksum()
+    return parameter_checksum(model)
 
 
 def coerce_batch(batch: Any) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
@@ -319,6 +332,7 @@ class Stage0Trainer:
     ) -> None:
         self.model = model
         self.config = config
+        self._baseline_checksum = _frozen_checksum(model)
         self.lr = float(lr)
         self.kappa = float(kappa)
         self.eta = float(eta)
@@ -345,9 +359,23 @@ class Stage0Trainer:
         self._truncate_state()
 
     @property
+    def baseline_checksum(self) -> str:
+        """Frozen parameter checksum recorded at construction (§2.1)."""
+        return self._baseline_checksum
+
+    @property
     def teacher(self) -> Any | None:
         """The KD teacher; ``None`` until KD is explicitly requested."""
         return self._teacher
+
+    def _assert_frozen_checksum(self) -> None:
+        """Raise if any frozen parameter changed during a step (§2.1)."""
+        current = _frozen_checksum(self.model)
+        if current != self._baseline_checksum:
+            raise RuntimeError(
+                "frozen parameter checksum changed: "
+                f"expected {self._baseline_checksum}, got {current}"
+            )
 
     def _get_teacher(self, device: torch.device) -> Any:
         if self._teacher is None:
@@ -562,6 +590,7 @@ class Stage0Trainer:
         counters["entropy_sum"] += recorder.entropy_sum
 
         self._truncate_state()  # cut BPTT out of the updated step as well
+        self._assert_frozen_checksum()  # §2.1: assert after every training step
         return StepResult(
             loss=float(total.detach()),
             components=components,

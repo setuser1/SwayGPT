@@ -381,6 +381,55 @@ def test_tied_head_uses_the_single_dynamic_embedding_state():
     )
 
 
+def test_post_forward_checkpoint_loads_into_a_fresh_model():
+    original = _model(seed=61)
+    ids = torch.randint(1, 128, (2, 4))
+    original(ids)  # materialize the batch-shaped dynamic state buffers
+    saved = original.state_dict()
+
+    fresh = _model(seed=61)
+    result = fresh.load_state_dict(saved)
+
+    assert not result.missing_keys
+    assert not result.unexpected_keys
+    out = fresh(torch.randint(1, 128, (2, 4)))
+    assert bool(torch.isfinite(out.logits).all())
+
+
+def test_legacy_checkpoint_with_batch_shaped_state_buffers_loads():
+    from dynamic_gpt2.state import DynamicNeuronStateManager
+
+    model = _model(seed=63)
+    model(torch.randint(1, 128, (2, 4)))
+    legacy = type(model.state_dict())(model.state_dict())
+    for name, module in model.named_modules():
+        if isinstance(module, DynamicNeuronStateManager):
+            for buffer in ("S", "B_prev"):
+                legacy[f"{name}.{buffer}"] = getattr(module, buffer).clone()
+
+    fresh = _model(seed=63)
+    result = fresh.load_state_dict(legacy)
+
+    assert not result.missing_keys
+    assert not result.unexpected_keys
+    out = fresh(torch.randint(1, 128, (2, 4)))
+    assert bool(torch.isfinite(out.logits).all())
+
+
+def test_generate_records_baseline_checksum_and_asserts_it(monkeypatch):
+    model = _model(seed=67, n_layer=1, n_embd=16, n_head=2)
+    ids = torch.randint(1, 128, (1, 3))
+    assert model.baseline_checksum == model.parameter_checksum()
+
+    generated = model.generate(ids, max_new_tokens=2)
+
+    assert bool(torch.isfinite(generated).all())
+    assert model.baseline_checksum == model.parameter_checksum()
+    monkeypatch.setattr(model, "parameter_checksum", lambda: "corrupted")
+    with pytest.raises(RuntimeError, match="checksum"):
+        model.generate(ids, max_new_tokens=1)
+
+
 def test_wrapped_gpt2_submodule_types_support_forward_and_backward():
     torch.manual_seed(41)
     base = GPT2LMHeadModel(_gpt2_config()).eval()

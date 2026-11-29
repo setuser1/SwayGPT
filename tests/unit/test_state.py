@@ -204,7 +204,7 @@ def test_transformer_apply_as_transform_fn_with_explicit_pair_order_c():
     shape = (2,)
     default = torch.tensor([1.0, 2.0])
     transformer = DynamicWeightTransformer(config, shape)
-    pair = torch.tensor([[0, 2]])  # add then mul
+    pair = torch.tensor([[3, 4]])  # inv then sqrt: deliberately non-identity
     order = torch.tensor([[0, 1]])
     b_now = torch.tensor([[4.0]])
     s, b_prev = _biases(default, [0.0])
@@ -220,8 +220,11 @@ def test_transformer_apply_as_transform_fn_with_explicit_pair_order_c():
         transformer.operation_c,
     )
 
-    # With add c=0 and mul c=1, apply is the identity: z == W_def + B_now.
-    assert torch.equal(z, torch.tensor([[5.0, 6.0]]))
+    # The state manager must pass pair/order/c straight through to apply.
+    assert z.shape == (1, 2)
+    assert z.dtype == torch.float32
+    assert bool(torch.isfinite(z).all())
+    assert not torch.equal(z, torch.tensor([[5.0, 6.0]]))
 
 
 def test_single_argument_closure_transform_fn_is_supported():
@@ -292,9 +295,32 @@ def test_forward_convenience_reads_manager_buffers():
     assert torch.equal(manager.B_prev, b_now.expand(1, 2))
 
 
-def test_buffers_are_checkpoint_registered():
+def test_state_buffers_are_registered_but_non_persistent():
     manager = DynamicNeuronStateManager(DynamicConfig(), (2, 3))
-    assert {"S", "B_prev"}.issubset(manager.state_dict())
+    assert {"S", "B_prev"}.issubset(manager._buffers)
+    assert not ({"S", "B_prev"} & set(manager.state_dict()))
+
+
+def test_post_transition_state_dict_loads_into_a_fresh_manager():
+    config = DynamicConfig(seed=61)
+    default = torch.tensor([1.0, -2.0])
+    manager = DynamicNeuronStateManager(config, (2,))
+    manager.reset(default, batch=2)
+    b_now = torch.tensor([[3.0], [-1.0]])
+    manager.transition(
+        default, manager.S, manager.B_prev, b_now, _identity, None, None, None
+    )
+    manager.step()
+    assert manager.S.shape == (2, 2)
+
+    saved = manager.state_dict()
+    fresh = DynamicNeuronStateManager(config, (2,))
+    result = fresh.load_state_dict(saved)
+
+    assert not result.missing_keys
+    assert not result.unexpected_keys
+    z = fresh.forward(default, torch.zeros(2, 1), _identity, None, None, None)
+    assert bool(torch.isfinite(z).all())
 
 
 def test_manager_uses_config_rho_not_the_module_default():

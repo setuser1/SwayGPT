@@ -126,6 +126,23 @@ def test_step_loss_is_finite_and_frozen_checksum_unchanged():
     ), "trainable mechanism parameters must actually update"
 
 
+def test_trainer_records_baseline_checksum_and_asserts_it_after_step(monkeypatch):
+    from dynamic_gpt2.training import Stage0Trainer
+
+    config = DynamicConfig(seed=71)
+    model = _model(config)
+    trainer = Stage0Trainer(model, config)
+    assert trainer.baseline_checksum == model.parameter_checksum()
+
+    result = trainer.step(_batch())
+    assert result.finite
+    assert model.parameter_checksum() == trainer.baseline_checksum
+
+    monkeypatch.setattr(model, "parameter_checksum", lambda: "corrupted")
+    with pytest.raises(RuntimeError, match="checksum"):
+        trainer.step(_batch())
+
+
 def test_entropy_component_is_beta_times_bernoulli_entropy_of_direction_p():
     from dynamic_gpt2.training import Stage0Trainer
 

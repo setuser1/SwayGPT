@@ -209,9 +209,13 @@ def transition(
 class DynamicNeuronStateManager(nn.Module):
     """Hold the per-batch state ``S`` and previous bias ``B_prev`` of one tensor.
 
-    Buffers are registered at construction as zero-length fp32 tensors so their
-    checkpoint keys always exist, then materialized by ``reset`` or the first
-    transition once the batch size is known. Both are ``[batch, *shape]``.
+    Buffers are registered at construction as zero-length fp32 tensors, then
+    materialized by ``reset`` or the first transition once the batch size is
+    known. Both are ``[batch, *shape]``. They are deliberately **non-persistent**:
+    batch-sized runtime state is transient and cannot be restored into a fresh
+    model, whose buffers still have zero length. Keeping it out of
+    ``state_dict()`` makes post-forward checkpoints loadable (and lets the next
+    forward rebuild state for its own batch size).
 
     ``transition`` has the exact brief signature and stages its result;
     ``step()`` then commits ``S = z`` and ``B_prev = B_now``. ``forward`` is a
@@ -227,8 +231,8 @@ class DynamicNeuronStateManager(nn.Module):
             raise ValueError("config.rho must be finite and >= 0")
 
         placeholder = torch.zeros((0,) + self.shape, dtype=torch.float32)
-        self.register_buffer("S", placeholder.clone())
-        self.register_buffer("B_prev", placeholder.clone())
+        self.register_buffer("S", placeholder.clone(), persistent=False)
+        self.register_buffer("B_prev", placeholder.clone(), persistent=False)
         self._pending_z: torch.Tensor | None = None
         self._pending_B: torch.Tensor | None = None
         self._pending_mask: torch.Tensor | None = None
