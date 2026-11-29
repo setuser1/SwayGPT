@@ -128,3 +128,14 @@ def test_fp16_features_are_projected_in_fp32():
 
     assert d.dtype == torch.float32 and p.dtype == torch.float32
     assert selector.q.dtype == torch.float32
+
+
+def test_init_registers_q_in_state_dict_before_any_forward():
+    selector = GlobalBiasDirectionSelector(DynamicConfig(seed=0))
+
+    selector.init(4)
+
+    state = selector.state_dict()
+    assert "q" in state
+    assert state["q"].shape == (1, 4)
+    assert torch.equal(state["q"], torch.zeros(1, 4))

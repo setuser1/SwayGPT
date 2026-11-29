@@ -49,10 +49,12 @@ class GlobalBiasDirectionSelector(nn.Module):
     """Sample one shared ``d ∈ {-1,+1}`` per token and batch element (§2.5).
 
     ``p = sigmoid(q(h))`` starts at exactly 0.5 because the linear readout
-    ``q`` is created zero-filled on the first ``forward`` (the feature width
-    is not part of the constructor). ``p`` is clipped to ``[eps, 1-eps]`` and
-    the Gumbel-Sigmoid draw uses that clipped logit, so the exploration floor
-    applies to the sampled direction itself, not only to the returned ``p``.
+    ``q`` is created zero-filled by ``init(features)`` (or lazily on the first
+    ``forward``; the feature width is not part of the constructor). Builders
+    must call ``init(features)`` before saving a checkpoint, otherwise
+    ``state_dict()`` has no ``q`` key yet. ``p`` is clipped to ``[eps, 1-eps]``
+    and the Gumbel-Sigmoid draw uses that clipped logit, so the exploration
+    floor applies to the sampled direction itself, not only to ``p``.
 
     The Gumbel noise comes from a seeded CPU generator advanced once per
     call; hard samples are returned exactly, while ``hard + (soft -
@@ -74,6 +76,22 @@ class GlobalBiasDirectionSelector(nn.Module):
         self.temperature = max(float(config.temperature), self.temperature_min)
         self.q: nn.Parameter | None = None
         self._generator = torch.Generator(device="cpu").manual_seed(config.seed)
+
+    def init(self, features: int) -> nn.Parameter:
+        """Register the zero-initialized ``q`` so checkpoints include it.
+
+        Idempotent: a second call with the same width leaves the trained
+        readout untouched. ``forward`` calls this lazily for compatibility,
+        but builders should call it before saving a checkpoint.
+        """
+        features = int(features)
+        if features <= 0:
+            raise ValueError("features must be > 0")
+        if self.q is None:
+            self.q = nn.Parameter(torch.zeros(1, features, dtype=torch.float32))
+        elif features != self.q.shape[-1]:
+            raise ValueError(f"q expects {self.q.shape[-1]} features, got {features}")
+        return self.q
 
     def set_temperature(self, value: float) -> None:
         """Set the sampling temperature, never below ``config.temperature_min``."""
@@ -98,16 +116,7 @@ class GlobalBiasDirectionSelector(nn.Module):
         it can be broadcast across all neurons of the module.
         """
         h32 = h.to(dtype=torch.float32)
-        features = h32.shape[-1]
-        if self.q is None:
-            self.q = nn.Parameter(
-                torch.zeros(1, features, dtype=torch.float32, device=h32.device)
-            )
-        elif features != self.q.shape[-1]:
-            raise ValueError(
-                f"q expects {self.q.shape[-1]} features, got {features}"
-            )
-
+        self.init(h32.shape[-1])
         logit = (h32 * self.q.to(h32.device)).sum(dim=-1, keepdim=True)
         p = torch.sigmoid(logit).clamp(self.epsilon, 1.0 - self.epsilon)
         clipped_logit = torch.log(p) - torch.log1p(-p)
