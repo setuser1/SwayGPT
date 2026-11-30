@@ -81,6 +81,13 @@ targets for a future matched-compute evaluation.
 - Important correction to record: the current foundation checkpoint (`models/gpt2-uniform20/`) was randomly reinitialized by the approved Variant A override, so training from it is training from random weights, **not** fine-tuning the original pretrained GPT-2. Original GPT-2 remains available from Hugging Face if the human later wants true fine-tuning.
 - Requirements before training: dataset licensing/terms review, deduplication, contamination check against evaluation sets, fixed held-out split, GPT-2 tokenizer, seed/multi-seed logging, and the §10 ablation matrix at matched compute/memory.
 - Human direction (2026-11-29): future training should use MLX or the GPU, not CPU. Current PyTorch code runs on MPS/CPU; an MLX run requires an MLX-specific backend or port, while MPS needs memory controls (smaller seq/batch, gradient checkpointing, possibly `PYTORCH_MPS_HIGH_WATERMARK_RATIO=0.0` with care) because seq 8 OOMed at ~28.6 GiB.
+
+### First bounded comparison (2026-11-29, Dolly 15k, seed 0, batch 1, seq 2, 5 steps, CPU)
+
+`evaluation/train_compare.py` ran SwayGPT and original GPT-2 on identical first-5 batches:
+- SwayGPT objective loss: 367572 → 250545 → 395143 → 200382 → 240931; LM components nearly identical to objective. Elapsed 1317 s.
+- Original GPT-2 fine-tuned LM loss: 13.65 → 4.86 → 0.30 → 11.22 → 10.86. Elapsed 3.6 s.
+- Interpretation: the dynamic model's random `Uniform(-20,20)` base produces enormous logits and ~4 orders of magnitude worse loss; this reflects the approved weight-range override, not a controlled test of the mechanism on pretrained weights. Baseline losses are noisy at lr 1e-4 with batch 1. No superiority claim is supported. Full result JSON: `evaluation/results/training-compare-seed0.json` (git-ignored).
 - Stage 0 (freeze base parameters, train new mechanisms only) is planned in the base spec; with a random base this may be insufficient — record results honestly and revisit if loss does not decrease.
 
 Implementation status (V2-B, pending verification): `src/dynamic_gpt2/data.py`
