@@ -16,6 +16,8 @@ This is a research artifact, not a claim of human-like thought or a better model
 
 The name describes the mechanism: GPT-2's parameters stay in place, but the weights actually used during computation **sway** with each incoming token. The proposed sentiment pathway sways bias terms at the whole-prompt level. "Homeostatic Dynamic Transformer" was considered and rejected because that term already names a different architecture — a low-dimensional controller that routes computation rather than performing it.
 
+In this project we call the per-token dynamic weight-shift neuron **Reasoning**. That is a local term for the mechanism, not a claim of human-like reasoning; see `GLOSSARY.md`.
+
 ---
 
 ## Status
