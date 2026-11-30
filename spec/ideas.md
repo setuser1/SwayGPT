@@ -80,6 +80,7 @@ targets for a future matched-compute evaluation.
 - Human describes the result as "a fine-tuned retrained GPT-2".
 - Important correction to record: the current foundation checkpoint (`models/gpt2-uniform20/`) was randomly reinitialized by the approved Variant A override, so training from it is training from random weights, **not** fine-tuning the original pretrained GPT-2. Original GPT-2 remains available from Hugging Face if the human later wants true fine-tuning.
 - Requirements before training: dataset licensing/terms review, deduplication, contamination check against evaluation sets, fixed held-out split, GPT-2 tokenizer, seed/multi-seed logging, and the §10 ablation matrix at matched compute/memory.
+- Human direction (2026-11-29): future training should use MLX or the GPU, not CPU. Current PyTorch code runs on MPS/CPU; an MLX run requires an MLX-specific backend or port, while MPS needs memory controls (smaller seq/batch, gradient checkpointing, possibly `PYTORCH_MPS_HIGH_WATERMARK_RATIO=0.0` with care) because seq 8 OOMed at ~28.6 GiB.
 - Stage 0 (freeze base parameters, train new mechanisms only) is planned in the base spec; with a random base this may be insufficient — record results honestly and revisit if loss does not decrease.
 
 Implementation status (V2-B, pending verification): `src/dynamic_gpt2/data.py`
