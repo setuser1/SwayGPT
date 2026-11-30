@@ -104,6 +104,20 @@ dynamic-gpt2-ablate --tiny --steps 2 --seed 0 # fast §10 matrix smoke
 dynamic-gpt2-smoke --max-steps 128 --time-budget 560 --device cpu
 ```
 
+### GPU / MPS training
+
+The comparison runner supports `--device mps --offload-saved`. Saved activations are offloaded to CPU with PyTorch's documented `torch.autograd.graph.save_on_cpu` API so the dynamic model fits in MPS memory:
+
+```bash
+PYTHONPATH=src python3 -m evaluation.train_compare \
+  --config configs/dolly.yaml --steps 2 --seq 2 --batch 1 --seed 0 \
+  --device mps --offload-saved
+```
+
+If MPS still hits its high-water limit, the runtime suggests `PYTORCH_MPS_HIGH_WATERMARK_RATIO=0.0`; opt in with `SWAYGPT_MPS_UNLIMITED=1` only with care, since it can exhaust system memory. Gradient checkpointing is deliberately not used: PyTorch warns that recomputation must match the forward, but SwayGPT's pair/order selectors resample each call.
+
+Sources: https://docs.pytorch.org/docs/2.15/notes/mps.html · https://docs.pytorch.org/docs/2.15/autograd.html#torch.autograd.graph.saved_tensors_hooks · https://docs.pytorch.org/docs/2.15/checkpoint.html
+
 The last command is an **out-of-band** long-running smoke, not part of pytest. It loads the real checkpoint, decodes one token at a time and checks finiteness plus the frozen checksum. A previous run completed 37/128 steps inside its 560 s budget (all finite, checksum unchanged); the 128-step completion remains a documented waiver. The waiver-closing run uses `--time-budget 3600` as a background job with **no short timeout** (see CLI examples below).
 
 ## CLI examples

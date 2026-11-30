@@ -4,19 +4,35 @@ Both runs consume the same first ``--steps`` batches from the same Dolly
 JSONL, with the same seed, batch size and sequence length. Results are written
 to ``evaluation/results/training-compare-seed<N>.json``.
 
+Sources for the GPU path:
+- MPS device usage: https://docs.pytorch.org/docs/2.15/notes/mps.html
+- Saved-tensor CPU offload: https://docs.pytorch.org/docs/2.15/autograd.html#torch.autograd.graph.saved_tensors_hooks
+- Gradient checkpointing was deliberately NOT used: the docs warn that
+  recomputation must match the forward, but our pair/order selectors resample.
+  https://docs.pytorch.org/docs/2.15/checkpoint.html
+
 Usage:
     PYTHONPATH=src python3 -m evaluation.train_compare \
-      --config configs/dolly.yaml --steps 5 --seq 8 --batch 1 --seed 0
+      --config configs/dolly.yaml --steps 5 --seq 8 --batch 1 --seed 0 \
+      --device mps --offload-saved
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import os
 import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+# MPS high-watermark override must be set before torch initializes the backend.
+# This env var is surfaced by the PyTorch MPS runtime OOM message; it is not
+# documented on https://docs.pytorch.org/docs/2.15/notes/mps.html (verified).
+# Use only with care: disabling the cap can exhaust system memory.
+if os.environ.get("SWAYGPT_MPS_UNLIMITED") == "1":
+    os.environ.setdefault("PYTORCH_MPS_HIGH_WATERMARK_RATIO", "0.0")
 
 import torch
 from transformers import GPT2LMHeadModel, GPT2TokenizerFast
@@ -40,7 +56,13 @@ def _batches(config: DynamicConfig, tokenizer: Any, steps: int, seq: int, batch:
     return [dict(b) for _, b in zip(range(steps), iter(data.train))]
 
 
-def _dynamic_run(batches: list[dict[str, torch.Tensor]], config: DynamicConfig, lr: float, device: torch.device) -> dict[str, Any]:
+def _dynamic_run(
+    batches: list[dict[str, torch.Tensor]],
+    config: DynamicConfig,
+    lr: float,
+    device: torch.device,
+    offload_saved: bool = False,
+) -> dict[str, Any]:
     torch.manual_seed(config.seed)
     model = DynamicGPT2Model(config).to(device)
     trainer = Stage0Trainer(model, config, lr=lr)
@@ -48,7 +70,14 @@ def _dynamic_run(batches: list[dict[str, torch.Tensor]], config: DynamicConfig, 
     rows: list[dict[str, Any]] = []
     for index, batch in enumerate(batches):
         moved = {k: v.to(device) for k, v in batch.items()}
-        result = trainer.step(moved)
+        # Saved-activation offload trades host memory for device memory without
+        # recomputing stochastic selectors. Official API:
+        # https://docs.pytorch.org/docs/2.15/autograd.html#torch.autograd.graph.saved_tensors_hooks
+        if offload_saved:
+            with torch.autograd.graph.save_on_cpu(pin_memory=False):
+                result = trainer.step(moved)
+        else:
+            result = trainer.step(moved)
         rows.append({"step": index, **result.to_dict()})
         print(f"dynamic step {index}: loss={result.loss:.4f} finite={result.finite}", flush=True)
     return {
@@ -94,6 +123,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--lr", type=float, default=1e-4)
     parser.add_argument("--device", choices=("auto", "cpu", "mps"), default="auto")
+    parser.add_argument(
+        "--offload-saved",
+        action="store_true",
+        help="Offload saved activations to CPU during the dynamic forward/backward step.",
+    )
     args = parser.parse_args(argv)
 
     config = DynamicConfig.from_yaml(ROOT / args.config)
@@ -107,7 +141,7 @@ def main(argv: list[str] | None = None) -> int:
     if not batches:
         raise SystemExit("no batches produced from the configured dataset")
 
-    dynamic = _dynamic_run(batches, config, args.lr, device)
+    dynamic = _dynamic_run(batches, config, args.lr, device, args.offload_saved)
     baseline = _baseline_run(batches, config, args.lr, device)
 
     payload = {
@@ -120,6 +154,8 @@ def main(argv: list[str] | None = None) -> int:
             "seed": args.seed,
             "lr": args.lr,
             "device": str(device),
+            "offload_saved": bool(args.offload_saved),
+            "mps_unlimited_env": os.environ.get("PYTORCH_MPS_HIGH_WATERMARK_RATIO", ""),
             "dataset": config.dataset_path,
         },
         "dynamic": dynamic,
