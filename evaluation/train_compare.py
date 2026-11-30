@@ -22,37 +22,28 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-# Parse --mps-memory-gb before importing torch: the high-watermark ratio must
-# be set before the MPS backend initializes. The conversion below is empirical,
-# not documented by PyTorch: this host reported a 30.19 GiB MPS cap at the
-# default ratio of 0.75, implying ~40.25 GiB of addressable MPS memory.
-for _i, _arg in enumerate(sys.argv):
-    if _arg == "--mps-memory-gb" and _i + 1 < len(sys.argv):
-        try:
-            _target_gb = float(sys.argv[_i + 1])
-        except ValueError:
-            continue
-        if not 12.0 <= _target_gb <= 16.0:
-            raise SystemExit("--mps-memory-gb must be between 12 and 16 GB")
-        os.environ.setdefault(
-            "PYTORCH_MPS_HIGH_WATERMARK_RATIO",
-            str(round(_target_gb / 40.25, 4)),
-        )
-
-# MPS high-watermark override must be set before torch initializes the backend.
-# This env var is surfaced by the PyTorch MPS runtime OOM message; it is not
-# documented on https://docs.pytorch.org/docs/2.15/notes/mps.html (verified).
-# Use only with care: disabling the cap can exhaust system memory.
-if os.environ.get("SWAYGPT_MPS_UNLIMITED") == "1":
-    os.environ.setdefault("PYTORCH_MPS_HIGH_WATERMARK_RATIO", "0.0")
-
 import torch
+
+# MPS allocator ratios are read when the backend starts, before the first
+# tensor is placed on "mps", but after `import torch`. The official allocator
+# header describes high as the hard limit and low as a soft limit that must not
+# exceed high: torch/include/ATen/mps/MPSAllocator.h (installed with torch).
+def set_mps_memory_cap(target_gb: float) -> float:
+    base_gib = torch.mps.recommended_max_memory() / (1024 ** 3)
+    ratio = round(float(target_gb) / base_gib, 4)
+    if ratio <= 0.0 or ratio > 1.0:
+        raise SystemExit(
+            f"--mps-memory-gb {target_gb} implies ratio {ratio} against "
+            f"recommended_max_memory {base_gib:.2f} GiB; use 12-16 GB"
+        )
+    os.environ["PYTORCH_MPS_HIGH_WATERMARK_RATIO"] = str(ratio)
+    os.environ["PYTORCH_MPS_LOW_WATERMARK_RATIO"] = str(ratio)
+    return ratio
 from transformers import GPT2LMHeadModel, GPT2TokenizerFast
 
 from dynamic_gpt2.config import DynamicConfig
@@ -163,7 +154,13 @@ def main(argv: list[str] | None = None) -> int:
     config.seed = args.seed
     if args.low_memory:
         config.low_memory = True
-    if args.device == "mps" or (args.device == "auto" and torch.backends.mps.is_available()):
+    # Set the MPS cap before any other MPS backend call, including
+    # is_available(), which initializes the allocator on this build.
+    if args.device in ("mps", "auto") and args.mps_memory_gb is not None:
+        set_mps_memory_cap(args.mps_memory_gb)
+    if args.device == "mps":
+        device = torch.device("mps")
+    elif args.device == "auto" and torch.backends.mps.is_available():
         device = torch.device("mps")
     else:
         device = torch.device("cpu")

@@ -116,7 +116,7 @@ PYTHONPATH=src python3 -m evaluation.train_compare \
   --device mps --mps-memory-gb 14
 ```
 
-`--mps-memory-gb` accepts 12–16 and sets `PYTORCH_MPS_HIGH_WATERMARK_RATIO` before torch initializes. The conversion from GB to ratio is empirical (`~40.25 GiB` addressable MPS memory on this host), not an official PyTorch API; the effective ratio is recorded in the result JSON.
+`--mps-memory-gb` accepts 12–16 and sets **both** `PYTORCH_MPS_HIGH_WATERMARK_RATIO` and `PYTORCH_MPS_LOW_WATERMARK_RATIO` to `target / torch.mps.recommended_max_memory()` **before any other MPS call**. On this host `recommended_max_memory()` is 17.76 GiB, so 14 GB gives ratio ~0.788. Setting only the high ratio fails with `invalid low watermark ratio 1.4`; the allocator header requires low ≤ high. Calling `torch.backends.mps.is_available()` before the cap silently initializes the allocator with the default 30.19 GiB limit, so the runner now sets the cap first. The effective ratio is recorded in the result JSON. Source: installed `torch/include/ATen/mps/MPSAllocator.h`.
 
 If MPS still hits its high-water limit, the runtime suggests `PYTORCH_MPS_HIGH_WATERMARK_RATIO=0.0`; do **not** use `SWAYGPT_MPS_UNLIMITED=1` on this 24 GB machine without a deliberate memory budget. Gradient checkpointing is deliberately not used: PyTorch warns that recomputation must match the forward, but SwayGPT's pair/order selectors resample each call.
 
