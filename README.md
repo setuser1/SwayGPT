@@ -113,8 +113,10 @@ For MPS, use the shared-parameter mode and a short sequence:
 ```bash
 PYTHONPATH=src python3 -m evaluation.train_compare \
   --config configs/dolly-lowmem.yaml --steps 2 --seq 4 --batch 1 --seed 0 \
-  --device mps
+  --device mps --mps-memory-gb 14
 ```
+
+`--mps-memory-gb` accepts 12–16 and sets `PYTORCH_MPS_HIGH_WATERMARK_RATIO` before torch initializes. The conversion from GB to ratio is empirical (`~40.25 GiB` addressable MPS memory on this host), not an official PyTorch API; the effective ratio is recorded in the result JSON.
 
 If MPS still hits its high-water limit, the runtime suggests `PYTORCH_MPS_HIGH_WATERMARK_RATIO=0.0`; do **not** use `SWAYGPT_MPS_UNLIMITED=1` on this 24 GB machine without a deliberate memory budget. Gradient checkpointing is deliberately not used: PyTorch warns that recomputation must match the forward, but SwayGPT's pair/order selectors resample each call.
 

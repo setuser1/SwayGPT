@@ -22,10 +22,28 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+# Parse --mps-memory-gb before importing torch: the high-watermark ratio must
+# be set before the MPS backend initializes. The conversion below is empirical,
+# not documented by PyTorch: this host reported a 30.19 GiB MPS cap at the
+# default ratio of 0.75, implying ~40.25 GiB of addressable MPS memory.
+for _i, _arg in enumerate(sys.argv):
+    if _arg == "--mps-memory-gb" and _i + 1 < len(sys.argv):
+        try:
+            _target_gb = float(sys.argv[_i + 1])
+        except ValueError:
+            continue
+        if not 12.0 <= _target_gb <= 16.0:
+            raise SystemExit("--mps-memory-gb must be between 12 and 16 GB")
+        os.environ.setdefault(
+            "PYTORCH_MPS_HIGH_WATERMARK_RATIO",
+            str(round(_target_gb / 40.25, 4)),
+        )
 
 # MPS high-watermark override must be set before torch initializes the backend.
 # This env var is surfaced by the PyTorch MPS runtime OOM message; it is not
@@ -124,6 +142,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--lr", type=float, default=1e-4)
     parser.add_argument("--device", choices=("auto", "cpu", "mps"), default="auto")
     parser.add_argument(
+        "--mps-memory-gb",
+        type=float,
+        default=None,
+        help="Cap MPS allocation at 12-16 GB (must be set before torch import).",
+    )
+    parser.add_argument(
         "--low-memory",
         action="store_true",
         help="Enable shared low-memory dynamic parameters (use with a small model on MPS).",
@@ -143,6 +167,11 @@ def main(argv: list[str] | None = None) -> int:
         device = torch.device("mps")
     else:
         device = torch.device("cpu")
+    if device.type == "mps" and args.offload_saved:
+        raise SystemExit(
+            "--offload-saved is forbidden on MPS: save_on_cpu trades device memory "
+            "for host memory, but Apple Silicon uses unified memory and this froze the OS."
+        )
     tokenizer = GPT2TokenizerFast.from_pretrained("gpt2")
     batches = _batches(config, tokenizer, args.steps, args.seq, args.batch, args.seed)
     if not batches:
@@ -163,7 +192,8 @@ def main(argv: list[str] | None = None) -> int:
             "device": str(device),
             "offload_saved": bool(args.offload_saved),
             "low_memory": bool(config.low_memory),
-            "mps_unlimited_env": os.environ.get("PYTORCH_MPS_HIGH_WATERMARK_RATIO", ""),
+            "mps_high_watermark_ratio": os.environ.get("PYTORCH_MPS_HIGH_WATERMARK_RATIO", ""),
+            "mps_memory_gb_requested": args.mps_memory_gb,
             "dataset": config.dataset_path,
         },
         "dynamic": dynamic,
