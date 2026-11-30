@@ -80,7 +80,8 @@ targets for a future matched-compute evaluation.
 - Human describes the result as "a fine-tuned retrained GPT-2".
 - Important correction to record: the current foundation checkpoint (`models/gpt2-uniform20/`) was randomly reinitialized by the approved Variant A override, so training from it is training from random weights, **not** fine-tuning the original pretrained GPT-2. Original GPT-2 remains available from Hugging Face if the human later wants true fine-tuning.
 - Requirements before training: dataset licensing/terms review, deduplication, contamination check against evaluation sets, fixed held-out split, GPT-2 tokenizer, seed/multi-seed logging, and the §10 ablation matrix at matched compute/memory.
-- Human direction (2026-11-29): future training should use MLX or the GPU, not CPU. Current PyTorch code runs on MPS/CPU; an MLX run requires an MLX-specific backend or port, while MPS needs memory controls (smaller seq/batch, gradient checkpointing, possibly `PYTORCH_MPS_HIGH_WATERMARK_RATIO=0.0` with care) because seq 8 OOMed at ~28.6 GiB.
+- Human direction (2026-11-29): future training should use MLX or the GPU, not CPU. Current PyTorch code runs on MPS/CPU; an MLX run requires an MLX-specific backend or port.
+- INCIDENT (2026-11-30): a low-memory MPS run with `--offload-saved` froze the OS at ~77 GiB allocated. PyTorch's `save_on_cpu` trades device memory for host memory; on Apple Silicon unified memory this can duplicate tensors and exhaust system memory. Do not use saved-activation offload on MPS here. Gradient checkpointing is also unsafe because our selectors resample on recompute. Use `configs/dolly-lowmem.yaml` (2,741 trainable params), short sequences, and no offload.
 
 ### First bounded comparison (2026-11-29, Dolly 15k, seed 0, batch 1, seq 2, 5 steps, CPU)
 

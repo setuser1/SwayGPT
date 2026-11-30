@@ -106,15 +106,17 @@ dynamic-gpt2-smoke --max-steps 128 --time-budget 560 --device cpu
 
 ### GPU / MPS training
 
-The comparison runner supports `--device mps --offload-saved`. Saved activations are offloaded to CPU with PyTorch's documented `torch.autograd.graph.save_on_cpu` API so the dynamic model fits in MPS memory:
+The comparison runner supports `--device mps`. **Do not use `--offload-saved` on Apple Silicon.** PyTorch documents `save_on_cpu` as trading device memory for host memory; on Apple Silicon's unified memory there is no separate host pool, so it can duplicate tensors and drive the whole system into swap. A low-memory MPS run using that flag froze the OS after reporting ~77 GiB allocated (2026-11-30).
+
+For MPS, use the shared-parameter mode and a short sequence:
 
 ```bash
 PYTHONPATH=src python3 -m evaluation.train_compare \
-  --config configs/dolly.yaml --steps 2 --seq 2 --batch 1 --seed 0 \
-  --device mps --offload-saved
+  --config configs/dolly-lowmem.yaml --steps 2 --seq 4 --batch 1 --seed 0 \
+  --device mps
 ```
 
-If MPS still hits its high-water limit, the runtime suggests `PYTORCH_MPS_HIGH_WATERMARK_RATIO=0.0`; opt in with `SWAYGPT_MPS_UNLIMITED=1` only with care, since it can exhaust system memory. Gradient checkpointing is deliberately not used: PyTorch warns that recomputation must match the forward, but SwayGPT's pair/order selectors resample each call.
+If MPS still hits its high-water limit, the runtime suggests `PYTORCH_MPS_HIGH_WATERMARK_RATIO=0.0`; do **not** use `SWAYGPT_MPS_UNLIMITED=1` on this 24 GB machine without a deliberate memory budget. Gradient checkpointing is deliberately not used: PyTorch warns that recomputation must match the forward, but SwayGPT's pair/order selectors resample each call.
 
 For MPS, use `--low-memory` (or `configs/dolly-lowmem.yaml`). It shares the learned operation parameters and selector logits while keeping per-neuron stochastic pair/order decisions; trainable parameters drop from ~2.12 B to 2,741, so AdamW state fits comfortably. Low-memory checkpoints are only shape-compatible with `low_memory=True` models.
 
