@@ -124,6 +124,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--lr", type=float, default=1e-4)
     parser.add_argument("--device", choices=("auto", "cpu", "mps"), default="auto")
     parser.add_argument(
+        "--low-memory",
+        action="store_true",
+        help="Enable shared low-memory dynamic parameters (use with a small model on MPS).",
+    )
+    parser.add_argument(
         "--offload-saved",
         action="store_true",
         help="Offload saved activations to CPU during the dynamic forward/backward step.",
@@ -132,6 +137,8 @@ def main(argv: list[str] | None = None) -> int:
 
     config = DynamicConfig.from_yaml(ROOT / args.config)
     config.seed = args.seed
+    if args.low_memory:
+        config.low_memory = True
     if args.device == "mps" or (args.device == "auto" and torch.backends.mps.is_available()):
         device = torch.device("mps")
     else:
@@ -155,6 +162,7 @@ def main(argv: list[str] | None = None) -> int:
             "lr": args.lr,
             "device": str(device),
             "offload_saved": bool(args.offload_saved),
+            "low_memory": bool(config.low_memory),
             "mps_unlimited_env": os.environ.get("PYTORCH_MPS_HIGH_WATERMARK_RATIO", ""),
             "dataset": config.dataset_path,
         },

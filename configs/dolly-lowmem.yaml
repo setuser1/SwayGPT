@@ -1,0 +1,11 @@
+# GPU/MPS training config: shared low-memory dynamic parameters.
+# Per-token stochastic pair/order decisions remain per neuron; only the
+# learned logits and operation parameters are shared.
+
+dataset_path: data/training/databricks-dolly-15k/dolly-text-label.jsonl
+dataset_format: jsonl
+text_field: text
+label_field: label
+low_memory: true
+enable_sentiment: false
+seed: 0

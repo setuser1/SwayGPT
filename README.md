@@ -116,6 +116,8 @@ PYTHONPATH=src python3 -m evaluation.train_compare \
 
 If MPS still hits its high-water limit, the runtime suggests `PYTORCH_MPS_HIGH_WATERMARK_RATIO=0.0`; opt in with `SWAYGPT_MPS_UNLIMITED=1` only with care, since it can exhaust system memory. Gradient checkpointing is deliberately not used: PyTorch warns that recomputation must match the forward, but SwayGPT's pair/order selectors resample each call.
 
+For MPS, use `--low-memory` (or `configs/dolly-lowmem.yaml`). It shares the learned operation parameters and selector logits while keeping per-neuron stochastic pair/order decisions; trainable parameters drop from ~2.12 B to 2,741, so AdamW state fits comfortably. Low-memory checkpoints are only shape-compatible with `low_memory=True` models.
+
 Sources: https://docs.pytorch.org/docs/2.15/notes/mps.html · https://docs.pytorch.org/docs/2.15/autograd.html#torch.autograd.graph.saved_tensors_hooks · https://docs.pytorch.org/docs/2.15/checkpoint.html
 
 The last command is an **out-of-band** long-running smoke, not part of pytest. It loads the real checkpoint, decodes one token at a time and checks finiteness plus the frozen checksum. A previous run completed 37/128 steps inside its 560 s budget (all finite, checksum unchanged); the 128-step completion remains a documented waiver. The waiver-closing run uses `--time-budget 3600` as a background job with **no short timeout** (see CLI examples below).

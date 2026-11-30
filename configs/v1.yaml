@@ -32,3 +32,4 @@ dataset_path: ""
 dataset_format: jsonl
 text_field: text
 label_field: label
+low_memory: false
