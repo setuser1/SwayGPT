@@ -257,6 +257,75 @@ def test_invalid_shape_is_rejected(shape):
         OperationPairSelector(DynamicConfig(), shape)
 
 
+# ---------------------------------------------------------------------------
+# Low-memory mode: one shared logit vector, independent per-neuron decisions
+# ---------------------------------------------------------------------------
+
+
+def test_low_memory_pair_logits_are_shared_but_decisions_vary_per_neuron():
+    selector = OperationPairSelector(DynamicConfig(seed=101, low_memory=True), (256,))
+
+    assert selector.logits.shape == (NUM_PAIRS,)
+    assert selector.logits.numel() == NUM_PAIRS
+
+    pair = selector.forward()
+    assert pair.shape == (256, 2)
+    assert torch.equal(pair, pair.round())
+    rows = {tuple(int(v) for v in row) for row in pair}
+    assert len(rows) > 1  # independent Gumbel noise per parameter element
+    assert all(row in PAIRS for row in rows)
+    assert not torch.equal(selector.forward(), pair)  # fresh draw per activation
+
+
+def test_low_memory_order_logits_are_shared_but_decisions_vary_per_row_and_neuron():
+    selector = OperationOrderSelector(DynamicConfig(seed=102, low_memory=True), (32,))
+
+    assert selector.logits.shape == (2,)
+    assert selector.logits.numel() == 2
+
+    order = selector.forward(6)
+    assert order.shape == (6, 32, 2)
+    assert torch.equal(order, order.round())
+    assert torch.all((order == 0) | (order == 1))
+    assert torch.equal(order[..., 0], 1 - order[..., 1])
+
+    flips = order[..., 0]
+    assert torch.any(flips == 0) and torch.any(flips == 1)
+    assert len({tuple(row.tolist()) for row in flips}) > 1
+    assert not torch.equal(selector.forward(6), order)
+
+
+def test_low_memory_straight_through_gradients_reach_shared_logits():
+    pair_selector = OperationPairSelector(
+        DynamicConfig(seed=103, low_memory=True), (64,)
+    )
+    order_selector = OperationOrderSelector(
+        DynamicConfig(seed=104, low_memory=True), (64,)
+    )
+
+    pair = pair_selector.forward()
+    order = order_selector.forward(2)
+    (pair[:, 0] + 2.0 * pair[:, 1]).sum().backward()
+    order[..., 0].sum().backward()
+
+    for selector in (pair_selector, order_selector):
+        grad = selector.logits.grad
+        assert grad is not None
+        assert grad.shape == selector.logits.shape
+        assert torch.isfinite(grad).all()
+        assert grad.abs().sum() > 0
+
+
+def test_low_memory_same_seed_reproduces_shared_logit_draws():
+    first = OperationPairSelector(DynamicConfig(seed=105, low_memory=True), (8,))
+    twin = OperationPairSelector(DynamicConfig(seed=105, low_memory=True), (8,))
+    order_first = OperationOrderSelector(DynamicConfig(seed=106, low_memory=True), (8,))
+    order_twin = OperationOrderSelector(DynamicConfig(seed=106, low_memory=True), (8,))
+
+    assert torch.equal(first.forward(), twin.forward())
+    assert torch.equal(order_first.forward(3), order_twin.forward(3))
+
+
 def test_nonpositive_batch_is_rejected():
     selector = OperationOrderSelector(DynamicConfig(), (2,))
 

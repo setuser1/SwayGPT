@@ -369,3 +369,81 @@ def test_operation_scales_receive_gradients_from_input_derived_c():
     assert transformer.operation_c["add"].grad.abs().sum() > 0
     assert transformer.operation_c["sub"].grad.abs().sum() > 0
     assert transformer.operation_c["mul"].grad.abs().sum() > 0
+
+
+# ---------------------------------------------------------------------------
+# Low-memory mode: one shared operation parameter per operation
+# ---------------------------------------------------------------------------
+
+
+def test_low_memory_operation_c_is_one_shared_value_per_operation():
+    transformer = DynamicWeightTransformer(
+        DynamicConfig(low_memory=True), (2, 3)
+    )
+
+    assert isinstance(transformer.operation_c, nn.ParameterDict)
+    assert set(transformer.operation_c) == set(OP_NAMES)
+    for name, param in transformer.operation_c.items():
+        assert isinstance(param, nn.Parameter)
+        assert param.shape == (1,), name
+        assert param.dtype == torch.float32
+        assert param.requires_grad
+        assert param.numel() == 1
+
+
+def test_low_memory_shared_operation_c_broadcasts_across_every_neuron():
+    transformer = DynamicWeightTransformer(
+        DynamicConfig(low_memory=True), (3,)
+    )
+    _set_s(transformer, add=0.5, mul=2.0)
+    e = torch.ones(2, 3)
+    x = torch.ones(2, 3)  # tanh(1) is the same for every neuron
+    pair = torch.tensor([[0, 2]] * 3, dtype=torch.long)
+    order = torch.zeros(2, 3, 2, dtype=torch.long)
+
+    z = transformer.apply(e, pair, order, transformer.operation_c, x=x)
+
+    expected = (1.0 + math.tanh(1.0) * 0.5) * 2.0
+    torch.testing.assert_close(z, torch.full((2, 3), expected))
+
+
+def test_low_memory_operation_c_receives_gradients_from_every_neuron():
+    transformer = DynamicWeightTransformer(
+        DynamicConfig(low_memory=True), (4,)
+    )
+    _set_s(transformer, add=0.5, mul=2.0)
+    e = torch.ones(2, 4)
+    x = torch.ones(2, 4)
+    pair = torch.tensor([[0, 2]] * 4, dtype=torch.long)
+    order = torch.zeros(2, 4, 2, dtype=torch.long)
+
+    transformer.apply(
+        e, pair, order, transformer.operation_c, x=x
+    ).sum().backward()
+
+    for name in ("add", "mul"):
+        grad = transformer.operation_c[name].grad
+        assert grad is not None
+        assert grad.shape == (1,)
+        assert torch.isfinite(grad).all()
+        assert grad.abs().sum() > 0
+
+
+def test_low_memory_add_scale_still_varied_by_current_token_features():
+    transformer = DynamicWeightTransformer(
+        DynamicConfig(low_memory=True), (2,)
+    )
+    _set_s(transformer, add=2.0, mul=1.0)
+    pair = torch.tensor([[0, 1], [0, 1]], dtype=torch.long)
+    order = torch.tensor([[0, 1], [0, 1]], dtype=torch.long)
+    w = torch.tensor([[1.0, 1.0]])
+
+    a = transformer.apply(
+        w, pair, order, transformer.operation_c, x=torch.tensor([[2.0, 2.0]])
+    )
+    b = transformer.apply(
+        w, pair, order, transformer.operation_c, x=torch.tensor([[-2.0, -2.0]])
+    )
+
+    torch.testing.assert_close(a, torch.tensor([[1.0, 1.0]]) + math.tanh(2.0) * 2.0)
+    torch.testing.assert_close(b, torch.tensor([[1.0, 1.0]]) - math.tanh(2.0) * 2.0)

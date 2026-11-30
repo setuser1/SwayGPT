@@ -49,3 +49,19 @@ def test_to_dict_from_yaml_round_trip(tmp_path):
 def test_v1_yaml_matches_defaults():
     cfg = DynamicConfig.from_yaml(REPO_ROOT / "configs" / "v1.yaml")
     assert cfg == DynamicConfig()
+
+
+def test_low_memory_defaults_to_false_and_is_explicitly_configurable():
+    assert DynamicConfig().low_memory is False
+    assert DynamicConfig(low_memory=True).low_memory is True
+
+
+def test_low_memory_round_trips_through_yaml(tmp_path):
+    original = DynamicConfig(low_memory=True)
+    path = tmp_path / "low_memory.yaml"
+    path.write_text(yaml.safe_dump(original.to_dict(), sort_keys=False))
+
+    loaded = DynamicConfig.from_yaml(path)
+
+    assert loaded == original
+    assert loaded.low_memory is True

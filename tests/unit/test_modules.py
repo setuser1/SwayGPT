@@ -373,3 +373,71 @@ def test_explicit_features_are_used_for_collective_bias():
         using_explicit.state_for("weight").B_prev,
         default.state_for("weight").B_prev,
     )
+
+
+# ---------------------------------------------------------------------------
+# Low-memory mode
+# ---------------------------------------------------------------------------
+
+
+def test_low_memory_wrapper_has_orders_of_magnitude_fewer_trainable_parameters():
+    base = _linear(in_features=32, out_features=32)
+    default = DynamicParameterModule(base, DynamicConfig(seed=109))
+    low = DynamicParameterModule(base, DynamicConfig(seed=109, low_memory=True))
+
+    default_count = sum(
+        param.numel() for param in default.parameters() if param.requires_grad
+    )
+    low_count = sum(
+        param.numel() for param in low.parameters() if param.requires_grad
+    )
+
+    assert low_count * 100 < default_count
+    # Per parameter tensor the shared selectors/operations cost 17 scalars.
+    for key in low.pair_selectors:
+        assert low.pair_selectors[key].logits.shape == (10,)
+        assert low.order_selectors[key].logits.shape == (2,)
+        for name in ("add", "sub", "mul", "inv", "sqrt"):
+            assert low.transformers[key].operation_c[name].shape == (1,)
+
+
+def test_low_memory_wrapper_preserves_per_element_state_and_trains_shared_logits():
+    torch.manual_seed(111)
+    module = nn.Linear(4, 3)
+    wrapped = DynamicParameterModule(module, DynamicConfig(seed=111, low_memory=True))
+    before = wrapped.frozen_checksum()
+    x = torch.randn(2, 4)
+
+    out = wrapped(x)
+    out.sum().backward()
+
+    assert out.shape == (2, 3)
+    assert bool(torch.isfinite(out).all())
+    assert wrapped.frozen_checksum() == before
+    # Dynamic state is still per parameter element, not per shared logit.
+    for name in wrapped.state_keys():
+        manager = wrapped.state_for(name)
+        assert tuple(manager.S.shape) == (2,) + tuple(wrapped._original_shape[name])
+    for key in wrapped.pair_selectors:
+        grad = wrapped.pair_selectors[key].logits.grad
+        assert grad is not None and grad.shape == (10,)
+        assert torch.isfinite(grad).all()
+        assert grad.abs().sum() > 0
+        order_grad = wrapped.order_selectors[key].logits.grad
+        assert order_grad is not None and order_grad.shape == (2,)
+        assert torch.isfinite(order_grad).all()
+        assert order_grad.abs().sum() > 0
+
+
+def test_low_memory_wrapper_is_reproducible_for_a_fixed_seed():
+    def build() -> DynamicParameterModule:
+        torch.manual_seed(113)
+        return DynamicParameterModule(
+            nn.Linear(4, 3), DynamicConfig(seed=113, low_memory=True)
+        )
+
+    a, b = build(), build()
+    x = torch.randn(2, 4)
+
+    assert torch.equal(a(x), b(x))
+    assert torch.equal(a(x), b(x))

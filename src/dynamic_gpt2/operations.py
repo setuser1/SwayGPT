@@ -166,11 +166,16 @@ class OperationPairSelector(nn.Module):
     """Sample one distinct-operation pair per neuron (spec §2.6, Task 6).
 
     ``logits`` is fp32 with shape ``[*shape, 10]`` and starts at zero, so all
-    ten pairs are equally likely. ``forward()`` returns *pair indices* shaped
-    ``[n_params, 2]``: fp32 values that are exactly integers in the forward
-    pass (hence valid inputs to ``DynamicWeightTransformer.apply``, which also
-    accepts the shaped ``[*shape, 2]`` layout by reshaping). Gradients are
-    routed through the soft Gumbel-Softmax (straight-through estimator).
+    ten pairs are equally likely. With ``config.low_memory`` it is one shared
+    vector of shape ``(10,)`` instead, while fresh Gumbel noise is still drawn
+    per parameter element: the shared logits are only a prior, so every neuron
+    keeps its own stochastic decision. ``forward()`` returns *pair indices*
+    shaped ``[n_params, 2]``: fp32 values that are exactly integers in the
+    forward pass (hence valid inputs to ``DynamicWeightTransformer.apply``,
+    which also accepts the shaped ``[*shape, 2]`` layout by reshaping).
+    Gradients are routed through the soft Gumbel-Softmax (straight-through
+    estimator); in low-memory mode the per-element paths sum into the shared
+    logits.
 
     Sampling draws fresh noise on every call from a generator seeded with
     ``config.seed``; the global RNG is never touched. Temperature is clamped
@@ -182,9 +187,11 @@ class OperationPairSelector(nn.Module):
         self.config = config
         self.shape = _normalize_shape(shape)
         self.numel = math.prod(self.shape)
+        self.low_memory = bool(config.low_memory)
         self.temperature, self.temperature_min = _sampling_temperature(config)
+        logits_shape = (NUM_PAIRS,) if self.low_memory else (*self.shape, NUM_PAIRS)
         self.logits = nn.Parameter(
-            torch.zeros(*self.shape, NUM_PAIRS, dtype=torch.float32)
+            torch.zeros(logits_shape, dtype=torch.float32)
         )
         self._generator = torch.Generator(device="cpu").manual_seed(config.seed)
 
@@ -198,6 +205,12 @@ class OperationPairSelector(nn.Module):
     def forward(self) -> torch.Tensor:
         """Return pair indices ``[n_params, 2]`` with a soft gradient path."""
         logits = self.logits
+        # Low-memory logits are shared across neurons; expanding them to the
+        # work shape keeps one independent Gumbel draw (and therefore one
+        # independent hard pair) per parameter element. The gradient of the
+        # expansion sums every element's soft path back into the shared logits.
+        if self.low_memory:
+            logits = logits.expand(*self.shape, NUM_PAIRS)
         noise = _gumbel_noise(tuple(logits.shape), self._generator).to(logits.device)
         soft = torch.softmax((logits + noise) / self.temperature, dim=-1)
         hard = nn.functional.one_hot(soft.argmax(-1), NUM_PAIRS).to(torch.float32)
@@ -210,13 +223,15 @@ class OperationOrderSelector(nn.Module):
     """Sample the order of the two selected operations afresh every call.
 
     ``logits`` is fp32 with shape ``[*shape, 2]`` (one per neuron/order) and
-    starts at zero. ``forward(batch)`` expands those logits to
-    ``[batch, *shape, 2]`` and draws independent Gumbel noise for every batch
-    row and neuron, so the order is resampled at every activation and never
-    shared across rows. It returns fp32 indices ``[batch, n_params, 2]`` that
-    are hard permutations ``(0, 1)`` or ``(1, 0)`` in the forward pass, with a
-    straight-through soft gradient path. The shaped ``[batch, *shape, 2]``
-    layout expected by ``DynamicWeightTransformer.apply`` is a reshape.
+    starts at zero. With ``config.low_memory`` it is one shared vector of shape
+    ``(2,)``; the expansion to ``[batch, *shape, 2]`` still draws independent
+    Gumbel noise for every batch row and neuron, so the order is resampled at
+    every activation and never shared across rows. It returns fp32 indices
+    ``[batch, n_params, 2]`` that are hard permutations ``(0, 1)`` or
+    ``(1, 0)`` in the forward pass, with a straight-through soft gradient path
+    that sums per-element gradients into the shared logits. The shaped
+    ``[batch, *shape, 2]`` layout expected by ``DynamicWeightTransformer.apply``
+    is a reshape.
 
     The private generator is seeded from ``config.seed``: identical seeds give
     identical sequences and every call advances the generator. Temperature is
@@ -228,8 +243,10 @@ class OperationOrderSelector(nn.Module):
         self.config = config
         self.shape = _normalize_shape(shape)
         self.numel = math.prod(self.shape)
+        self.low_memory = bool(config.low_memory)
         self.temperature, self.temperature_min = _sampling_temperature(config)
-        self.logits = nn.Parameter(torch.zeros(*self.shape, 2, dtype=torch.float32))
+        logits_shape = (2,) if self.low_memory else (*self.shape, 2)
+        self.logits = nn.Parameter(torch.zeros(logits_shape, dtype=torch.float32))
         self._generator = torch.Generator(device="cpu").manual_seed(config.seed)
 
     def set_temperature(self, value: float) -> None:
@@ -263,12 +280,15 @@ class DynamicWeightTransformer(nn.Module):
             An integer is treated as a one-dimensional shape.
 
     ``operation_c`` is an ``nn.ParameterDict`` with one fp32 Parameter of
-    ``shape`` per operation. For add/sub the parameter is the learned scale
-    ``s_j`` in ``c = tanh(x_j) * s_j``; for mul it is the raw value whose
-    softplus is the strictly positive multiplier. ``inv``/``sqrt`` keep unused
-    identity placeholders. ``apply`` accepts ``c`` either as that dict (or any
-    mapping with the five names) or as a tensor with leading dimension 5 and the
-    same trailing shape, with optional batch dimensions before ``shape``.
+    ``shape`` per operation. With ``config.low_memory`` each entry is one
+    shared scalar of shape ``(1,)`` instead, broadcast across every neuron
+    during ``apply``; only the input-derived ``tanh(x_j)`` factor still varies
+    per neuron. For add/sub the parameter is the learned scale ``s_j`` in
+    ``c = tanh(x_j) * s_j``; for mul it is the raw value whose softplus is the
+    strictly positive multiplier. ``inv``/``sqrt`` keep unused identity
+    placeholders. ``apply`` accepts ``c`` either as that dict (or any mapping
+    with the five names) or as a tensor with leading dimension 5 and the same
+    trailing shape, with optional batch dimensions before ``shape``.
     """
 
     def __init__(self, config: DynamicConfig, shape: int | Sequence[int]):
@@ -276,6 +296,7 @@ class DynamicWeightTransformer(nn.Module):
         self.config = config
         self.shape = _normalize_shape(shape)
         self.numel = math.prod(self.shape)
+        self.low_memory = bool(config.low_memory)
 
         self.weight_clamp = float(config.weight_clamp)
         self.inverse_eps = float(config.inverse_eps)
@@ -287,20 +308,22 @@ class DynamicWeightTransformer(nn.Module):
 
         # Identity-at-init: add/sub scales are zero (so c = 0 for any x), the
         # mul raw value is inverse-softplus(1), and the two safeguarded ops
-        # ignore c. All are separate from W_def.
+        # ignore c. All are separate from W_def. Low-memory builds one shared
+        # scalar per operation instead of one value per parameter element.
+        param_shape = (1,) if self.low_memory else self.shape
         self.operation_c = nn.ParameterDict(
             {
-                "add": nn.Parameter(torch.zeros(self.shape, dtype=torch.float32)),
-                "sub": nn.Parameter(torch.zeros(self.shape, dtype=torch.float32)),
+                "add": nn.Parameter(torch.zeros(param_shape, dtype=torch.float32)),
+                "sub": nn.Parameter(torch.zeros(param_shape, dtype=torch.float32)),
                 "mul": nn.Parameter(
                     torch.full(
-                        self.shape,
+                        param_shape,
                         math.log(math.expm1(1.0)),
                         dtype=torch.float32,
                     )
                 ),
-                "inv": nn.Parameter(torch.zeros(self.shape, dtype=torch.float32)),
-                "sqrt": nn.Parameter(torch.zeros(self.shape, dtype=torch.float32)),
+                "inv": nn.Parameter(torch.zeros(param_shape, dtype=torch.float32)),
+                "sqrt": nn.Parameter(torch.zeros(param_shape, dtype=torch.float32)),
             }
         )
 
@@ -362,9 +385,23 @@ class DynamicWeightTransformer(nn.Module):
         stacked = stacked.to(dtype=torch.float32, device=device)
 
         core = tuple(stacked.shape[1:])
+        try:
+            broadcastable = (
+                tuple(torch.broadcast_shapes(core, self.shape)) == self.shape
+            )
+        except RuntimeError:
+            broadcastable = False
         if core == self.shape:
             stacked = stacked.reshape(
                 (_NUM_OPS,) + (1,) * len(batch_shape) + self.shape
+            ).expand((_NUM_OPS,) + batch_shape + self.shape)
+        elif broadcastable:
+            # A low-memory operation parameter is one shared scalar (1,); it
+            # broadcasts across every neuron. It may also be shaped per output
+            # channel as long as it is broadcastable to the parameter shape.
+            padding = len(batch_shape) + len(self.shape) - len(core)
+            stacked = stacked.reshape(
+                (_NUM_OPS,) + (1,) * padding + core
             ).expand((_NUM_OPS,) + batch_shape + self.shape)
         elif (
             len(core) == len(batch_shape) + len(self.shape)

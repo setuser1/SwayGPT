@@ -372,6 +372,84 @@ def test_seed_reproducibility_and_fp32_state():
             assert manager.B_prev.dtype == torch.float32
 
 
+# ---------------------------------------------------------------------------
+# Low-memory mode
+# ---------------------------------------------------------------------------
+
+
+def _low_memory_model(seed: int = 0, **kwargs) -> DynamicGPT2Model:
+    torch.manual_seed(1234)
+    return DynamicGPT2Model(
+        DynamicConfig(seed=seed, low_memory=True),
+        checkpoint=None,
+        gpt2_config=_gpt2_config(**kwargs),
+    )
+
+
+def test_low_memory_model_has_orders_of_magnitude_fewer_trainable_parameters():
+    default = _model(seed=107, n_layer=1, n_embd=32)
+    low = _low_memory_model(seed=107, n_layer=1, n_embd=32)
+
+    default_trainable = sum(
+        param.numel() for param in default.parameters() if param.requires_grad
+    )
+    low_trainable = sum(
+        param.numel() for param in low.parameters() if param.requires_grad
+    )
+
+    assert low_trainable * 100 < default_trainable
+    for wrapper in low.wrapped_modules:
+        for key in wrapper.pair_selectors:
+            assert wrapper.pair_selectors[key].logits.shape == (10,)
+            assert wrapper.order_selectors[key].logits.shape == (2,)
+            for name in ("add", "sub", "mul", "inv", "sqrt"):
+                assert wrapper.transformers[key].operation_c[name].shape == (1,)
+
+
+def test_low_memory_model_forward_backward_preserves_invariants():
+    model = _low_memory_model(seed=108, n_layer=1, n_embd=32)
+    ids = torch.randint(1, 128, (2, 4))
+    labels = ids.clone()
+    before = parameter_checksum(model.base)
+
+    out = model(ids, labels=labels)
+    out.loss.backward()
+
+    assert out.logits.shape == (2, 4, 128)
+    assert bool(torch.isfinite(out.loss)) and bool(torch.isfinite(out.logits).all())
+    assert parameter_checksum(model.base) == before
+    assert model.lm_head.embedding is model.wte
+    assert model.hf_config is model.base.config
+
+    saw_shared_grad = False
+    for wrapper in model.wrapped_modules:
+        for key in wrapper.pair_selectors:
+            grad = wrapper.pair_selectors[key].logits.grad
+            assert grad is not None and grad.shape == (10,)
+            assert torch.isfinite(grad).all()
+            saw_shared_grad = saw_shared_grad or bool(grad.abs().sum() > 0)
+    assert saw_shared_grad
+
+
+def test_low_memory_model_state_dict_stays_deduplicated_and_round_trips():
+    model = _low_memory_model(seed=110, n_layer=1, n_embd=32)
+    model(torch.randint(1, 128, (2, 3)))
+    saved = model.state_dict()
+
+    seen: dict = {}
+    for key, tensor in saved.items():
+        signature = _storage_signature(tensor)
+        assert signature not in seen, f"{key} duplicates {seen[signature]}"
+        seen[signature] = key
+
+    fresh = _low_memory_model(seed=110, n_layer=1, n_embd=32)
+    result = fresh.load_state_dict(saved)
+    assert not result.missing_keys
+    assert not result.unexpected_keys
+    out = fresh(torch.randint(1, 128, (2, 3)))
+    assert bool(torch.isfinite(out.logits).all())
+
+
 def test_tied_head_uses_the_single_dynamic_embedding_state():
     model = _model(seed=37)
     ids = torch.randint(1, 128, (2, 3))

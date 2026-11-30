@@ -39,6 +39,9 @@ class DynamicConfig:
     seed: int = 0
     lambda_bias: float = 1.0
     enable_kd: bool = False
+    # Share each selector/operation parameter across neurons instead of owning
+    # one per parameter element. Sampling stays per element and per batch row.
+    low_memory: bool = False
     enable_sentiment: bool = False
     sentiment_lambda: float = 1.0
     sentiment_alpha_init: float = 0.0
