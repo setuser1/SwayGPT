@@ -75,6 +75,15 @@ Status: captured only. Each item needs its own spec/design decision before code;
 - Confounders noted by the human (2026-11-30): original GPT-2 was trained on roughly 8 million scraped web pages with cleaner, faster code and much larger batches. Our comparison uses 15k Dolly examples, batch 1, a 1-step untrained dynamic mechanism, and a much slower Python implementation. The gap therefore reflects training scale, engineering maturity, and batch size at least as much as architecture.
 - Fair-test requirements before any superiority claim: same original weights, same token budget, matched batch/gradient-accumulation, same optimizer schedule, multiple seeds, and clean code paths for both models.
 
+## Mock-up model (decided 2026-11-30, explicitly deferred)
+
+Human chose the **tiny GPT-2 twin** approach, but said "not now". When implemented later:
+- Build a small GPT-2-shaped model (proposed: 4 layers, 128 hidden, 4 heads) with a static twin and a dynamic twin using the same initial weights.
+- Train both on the same data, same seed, same token budget, matched effective batch, and the same optimizer schedule.
+- Compare LM loss/perplexity with multiple seeds; this isolates the dynamic mechanism from GPT-2's ~8M-page pretraining advantage and from differences in code maturity.
+
+Status: decision recorded only; no code to be written in this turn.
+
 ## Comparison visualizer (planned → generator implemented, data pending)
 
 Human direction (2026-11-29): build a visualizer showing how the dynamic architecture compares with original GPT-2 and locally installed models (`huihui-qwen3.5-9b-abliterated`, `gemma4:e4b-mlx`, plus others). Requirements when built:
