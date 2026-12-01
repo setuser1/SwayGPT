@@ -197,6 +197,11 @@ sentiment-classification head (`spec/SPEC-sentiment-additive.md`, 2026-11-29).
 No tests were written or run for these V2 calls in the implementation phase;
 verification is a separate phase.
 
+## 2026-11-30 calls: original-weight baseline
+
+- **Our call (provisional, not a human decision):** build `models/gpt2-original/` from the pretrained `gpt2` checkpoint instead of overwriting `models/gpt2-uniform20/`. Reason: the human asked to restore original weights for a fair baseline; keeping the old checkpoint preserves the earlier approved override as an experiment.
+- **Our call (provisional):** `configs/original.yaml` sets `low_memory=true`, `lambda_bias=0.001`, `inverse_eps=1.0`, `weight_clamp=2.0`. Reason: the summed per-token bias and inverse on near-zero GPT-2 weights otherwise saturate effective weights at the clamp and destroy the baseline. Cost if wrong: these attenuations weaken the literal §2.4/§2.6 math and must be treated as documented deviations, never as the faithful mechanism.
+
 ## Not our calls
 
 - Q4 is already resolved by the human clarification (above); we made no call.

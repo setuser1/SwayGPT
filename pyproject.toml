@@ -17,6 +17,7 @@ dev = ["pytest>=8", "pytest-cov>=5"]
 # `PYTHONPATH=src python3 -m evaluation.ablate ...` etc., with no sys.path hack.
 [project.scripts]
 dynamic-gpt2-build-checkpoint = "scripts.build_uniform_gpt2:main"
+dynamic-gpt2-build-original = "scripts.build_original_checkpoint:main"
 dynamic-gpt2-ablate = "evaluation.ablate:main"
 dynamic-gpt2-smoke = "evaluation.smoke_full_generation:main"
 dynamic-gpt2-visualize = "evaluation.visualize:main"

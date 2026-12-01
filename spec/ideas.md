@@ -56,6 +56,23 @@ for future evaluation, not a finished result: matched compute/memory, multi-seed
 runs and reasoning benchmarks have not been produced. No superiority claim is
 valid until this matrix produces evidence.
 
+## V3 improvement opportunities (human brainstorm, 2026-11-30; not implemented)
+
+- Apply **Prompt Sentiment** only to the input layer instead of all affine bias terms.
+- Provide more tokens to Prompt Sentiment (larger context for the whole-prompt valence).
+- Change how Prompt Sentiment is calculated (alternate pooling, direction, or gate formulation).
+- Make **Reasoning** a one-time operation per token that snaps straight back to default weights — this would replace the current reset-and-retention lifecycle and needs a spec change before implementation.
+- Token assumption / speculative execution: predict the next token while the current one is still running, increasing tokens per second.
+- Error correction from the prediction to the result: use the speculative prediction's residual to correct the next step.
+
+Status: captured only. Each item needs its own spec/design decision before code; do not silently fold them into V1/V2 behavior.
+
+## Original-weight baseline (2026-11-30)
+
+- Built `models/gpt2-original/` from the real pretrained `gpt2` checkpoint; checksum matches the source. This does not overwrite `models/gpt2-uniform20/`.
+- `configs/original.yaml` uses `low_memory: true`, `lambda_bias: 0.001`, `inverse_eps: 1.0`, `weight_clamp: 2.0` as our provisional calls (to be recorded in `spec/decisions.md`), keeping dynamic shifts comparable to GPT-2's ~0.02 weight scale.
+- 1-step CPU check (seed 0, batch 1, seq 2): dynamic LM loss improved from 16,596 → 98.3 as safeguards tightened; baseline GPT-2 loss 13.6. Still far from baseline; no superiority claim.
+
 ## Comparison visualizer (planned → generator implemented, data pending)
 
 Human direction (2026-11-29): build a visualizer showing how the dynamic architecture compares with original GPT-2 and locally installed models (`huihui-qwen3.5-9b-abliterated`, `gemma4:e4b-mlx`, plus others). Requirements when built:

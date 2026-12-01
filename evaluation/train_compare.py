@@ -71,9 +71,11 @@ def _dynamic_run(
     lr: float,
     device: torch.device,
     offload_saved: bool = False,
+    checkpoint: str | None = None,
 ) -> dict[str, Any]:
     torch.manual_seed(config.seed)
-    model = DynamicGPT2Model(config).to(device)
+    model = DynamicGPT2Model(config, checkpoint=checkpoint) if checkpoint else DynamicGPT2Model(config)
+    model = model.to(device)
     trainer = Stage0Trainer(model, config, lr=lr)
     started = time.monotonic()
     rows: list[dict[str, Any]] = []
@@ -126,6 +128,11 @@ def _baseline_run(batches: list[dict[str, torch.Tensor]], config: DynamicConfig,
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", default="configs/dolly.yaml")
+    parser.add_argument(
+        "--checkpoint",
+        default=None,
+        help="DynamicGPT2Model checkpoint directory (default: bundled random-weight checkpoint).",
+    )
     parser.add_argument("--steps", type=int, default=5)
     parser.add_argument("--seq", type=int, default=8)
     parser.add_argument("--batch", type=int, default=1)
@@ -174,7 +181,9 @@ def main(argv: list[str] | None = None) -> int:
     if not batches:
         raise SystemExit("no batches produced from the configured dataset")
 
-    dynamic = _dynamic_run(batches, config, args.lr, device, args.offload_saved)
+    dynamic = _dynamic_run(
+        batches, config, args.lr, device, args.offload_saved, args.checkpoint
+    )
     baseline = _baseline_run(batches, config, args.lr, device)
 
     payload = {
@@ -192,6 +201,7 @@ def main(argv: list[str] | None = None) -> int:
             "mps_high_watermark_ratio": os.environ.get("PYTORCH_MPS_HIGH_WATERMARK_RATIO", ""),
             "mps_memory_gb_requested": args.mps_memory_gb,
             "dataset": config.dataset_path,
+            "checkpoint": args.checkpoint,
         },
         "dynamic": dynamic,
         "baseline_original_gpt2_finetuned": baseline,
