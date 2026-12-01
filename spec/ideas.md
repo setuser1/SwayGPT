@@ -72,6 +72,8 @@ Status: captured only. Each item needs its own spec/design decision before code;
 - Built `models/gpt2-original/` from the real pretrained `gpt2` checkpoint; checksum matches the source. This does not overwrite `models/gpt2-uniform20/`.
 - `configs/original.yaml` uses `low_memory: true`, `lambda_bias: 0.001`, `inverse_eps: 1.0`, `weight_clamp: 2.0` as our provisional calls (to be recorded in `spec/decisions.md`), keeping dynamic shifts comparable to GPT-2's ~0.02 weight scale.
 - 1-step CPU check (seed 0, batch 1, seq 2): dynamic LM loss improved from 16,596 → 98.3 as safeguards tightened; baseline GPT-2 loss 13.6. Still far from baseline; no superiority claim.
+- Confounders noted by the human (2026-11-30): original GPT-2 was trained on roughly 8 million scraped web pages with cleaner, faster code and much larger batches. Our comparison uses 15k Dolly examples, batch 1, a 1-step untrained dynamic mechanism, and a much slower Python implementation. The gap therefore reflects training scale, engineering maturity, and batch size at least as much as architecture.
+- Fair-test requirements before any superiority claim: same original weights, same token budget, matched batch/gradient-accumulation, same optimizer schedule, multiple seeds, and clean code paths for both models.
 
 ## Comparison visualizer (planned → generator implemented, data pending)
 
