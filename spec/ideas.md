@@ -82,7 +82,9 @@ Human chose the **tiny GPT-2 twin** approach, but said "not now". When implement
 - Train both on the same data, same seed, same token budget, matched effective batch, and the same optimizer schedule.
 - Compare LM loss/perplexity with multiple seeds; this isolates the dynamic mechanism from GPT-2's ~8M-page pretraining advantage and from differences in code maturity.
 
-Status: decision recorded only; no code to be written in this turn.
+Status: implemented 2026-12-01 as `src/dynamic_gpt2/mockup.py`, `configs/mockup.yaml`, `evaluation/mockup_compare.py`, and `tests/unit/test_mockup.py`. Tiny topology: 4 layers / 128 hidden / 4 heads; 965 dynamic trainable params vs 7,259,008 static params.
+
+First smoke (2026-12-01, CPU, seed 0, batch 1, seq 8, 2 steps): step 0 dynamic 30.39 / static 10.96; step 1 dynamic 31.99 / static 10.48. Initial weights matched and frozen dynamic checksum unchanged. Dynamic loss rose while static fell. This is a 2-step single-seed diagnostic, not a result; no superiority claim. Longer matched-budget/multi-seed runs remain required.
 
 ## Comparison visualizer (planned → generator implemented, data pending)
 
