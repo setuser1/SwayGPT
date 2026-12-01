@@ -55,6 +55,22 @@ No tests have been run for these V2 additions in this phase; see `spec/ideas.md`
 
 ---
 
+## Tiny GPT-2 twin mock-up
+
+`src/dynamic_gpt2/mockup.py` builds a small 4-layer/128-hidden GPT-2-shaped pair from **identical initial weights**: a dynamic twin (only the new mechanism parameters are trainable) and a static `GPT2LMHeadModel` twin (all parameters trainable). Both consume the same Dolly batches with AdamW at the same learning rate, which isolates the dynamic mechanism from GPT-2's pretraining and code-maturity advantages. Run the CPU-only comparison:
+
+```bash
+PYTHONPATH=src python3 -m evaluation.mockup_compare \
+  --config configs/mockup.yaml --steps 2 --seq 8 --batch 1 --lr 1e-4 \
+  --seed 0 --device cpu
+```
+
+Per-step LM losses for both twins are written to `evaluation/results/mockup-seed<N>.json`.
+
+**Fair-test caveat:** matched initial weights, batches and learning rate make this a controlled diagnostic, not a superiority claim. One seed pair and a handful of steps say nothing about GPT-2-scale language ability; a fair test needs multiple seeds, a matched token budget and the same optimizer schedule.
+
+---
+
 ## Prerequisites
 
 - Python ≥ 3.11 (developed and validated on 3.14), PyTorch ≥ 2.13, `transformers` ≥ 5.24, PyYAML ≥ 6 — declared in `pyproject.toml`.

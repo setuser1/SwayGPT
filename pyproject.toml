@@ -22,6 +22,7 @@ dynamic-gpt2-ablate = "evaluation.ablate:main"
 dynamic-gpt2-smoke = "evaluation.smoke_full_generation:main"
 dynamic-gpt2-visualize = "evaluation.visualize:main"
 dynamic-gpt2-train-compare = "evaluation.train_compare:main"
+dynamic-gpt2-mockup = "evaluation.mockup_compare:main"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

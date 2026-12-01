@@ -1,0 +1,15 @@
+# Tiny GPT-2 twin mock-up config (spec/ideas.md "Mock-up model").
+# low_memory keeps the trainable mechanism small; the other three values mirror
+# configs/original.yaml's documented safeguards so dynamic shifts stay near
+# GPT-2's ~0.02 weight scale. Sentiment stays off for the base comparison.
+
+dataset_path: data/training/databricks-dolly-15k/dolly-text-label.jsonl
+dataset_format: jsonl
+text_field: text
+label_field: label
+low_memory: true
+lambda_bias: 0.001
+inverse_eps: 1.0
+weight_clamp: 2.0
+enable_sentiment: false
+seed: 0
